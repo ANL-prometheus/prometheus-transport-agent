@@ -160,7 +160,7 @@ DeepLynx file storage.
 | `USER_IDENTITY_PUBLIC_KEY` | Multi-user identity (alternative to `JWKS_URL`): a static public key from the platform operator. **Never** the private key — this agent only verifies. Won't observe a key rotated through the admin UI; re-ask the operator for the new key if verification starts failing. |
 | `USER_IDENTITY_ISS` / `USER_IDENTITY_AUD` | Must match the platform operator's values exactly. |
 
-See `.env.example` for the full list (including optional DeepLynx and proxy settings).
+`.env.example` has the settings to fill in; `docker-compose.yml` lists every optional one.
 
 ### Verifying platform users (multi-user)
 
