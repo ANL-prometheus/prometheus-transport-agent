@@ -1,0 +1,106 @@
+{
+  "name": "Team-5 Table Plot Agent",
+  "description": "Extracts and publishes a table that can be plotted.",
+  "version": "1.0.0",
+  "capabilities": {
+    "streaming": true,
+    "pushNotifications": false
+  },
+  "skills": [
+    {
+      "id": "team_5_extract_table",
+      "name": "Team-5 Table Extraction",
+      "description": "Find one table in an uploaded markdown document by matching the user's description against the table captions, parse it, and publish it as a table artifact with clean numeric columns.",
+      "usage_notes": "Use when the user refers to a table inside a markdown/text document. To plot the extracted table, pass the returned table_artifact_id to team_5_plot_table. Not for CSV files: those can be plotted directly. If the user's request is vauge or they don't specify which table in the file, don't pick one at random, ask for clarification. If there are no tables, error.",
+      "tags": [
+        "table",
+        "markdown",
+        "extract"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "document_artifact_id": {
+            "type": "string",
+            "x_artifact_ref": "single",
+            "description": "The markdown document artifact."
+          },
+          "table_description": {
+            "type": "string",
+            "description": "How the user referred to the table, in their words, e.g. 'the table with population data'. Matched against the table captions by meaning."
+          }
+        },
+        "required": [
+          "document_artifact_id",
+          "table_description"
+        ]
+      },
+      "output_format": "JSON with keys: status, table_artifact_id, caption, columns, numeric_columns, row_count, why_this_table"
+    },
+    {
+      "id": "team_5_plot_table",
+      "name": "Team-5 Table Plot Analysis",
+      "description": "Plot one or more numeric Y columns against an X column as a PNG line, scatter, or grouped bar chart. Multiple series share one Y axis and have a legend. Works on an uploaded CSV file or on a table produced by team_5_extract_table. If the user names no columns, call it with only table_artifact_id: the skill asks, offering the real column names. Do not guess columns.",
+      "usage_notes": "Use for 'plot', 'chart', 'graph' requests on tabular data. For a table inside a markdown document, call team_5_extract_table first and pass its table_artifact_id here. Not for markdown documents directly. Column names may be approximate ('temperature').",
+      "requires_approval": false,
+      "expected_duration_seconds": 5,
+      "output_format": "JSON with keys: status, artifact_id, x_column, y_columns, kind, x_scale, y_scale; legacy y_column is the sole Y column for single-series plots and null for multiple series",
+      "tags": [
+        "plot",
+        "chart",
+        "csv",
+        "table"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "table_artifact_id": {
+            "type": "string",
+            "x_artifact_ref": "single",
+            "description": "Artifact ID of an uploaded CSV file, or the table_artifact_id returned by team_5_extract_table."
+          },
+          "x_column": {
+            "type": "string",
+            "description": "The name of the x axis, or the name of the column (approximate ok)"
+          },
+          "y_column": {
+            "type": "string",
+            "description": "One numeric Y column, for compatibility with single-series requests. Use y_columns for multiple series."
+          },
+          "y_columns": {
+            "type": "array",
+            "items": {"type": "string"},
+            "uniqueItems": true,
+            "description": "Numeric Y columns to plot, in legend order (exact names or unique substrings). Takes precedence over y_column. If omitted, the skill asks for a column using the real names."
+          },
+          "title": {
+            "type": "string",
+            "description": "Optional plot title. Defaults to readable selected column labels with units, in y vs x order. The source caption is preserved in artifact metadata."
+          },
+          "x_scale": {
+            "type": "string",
+            "enum": ["linear", "log"],
+            "description": "X axis scale; defaults to linear. Use log only when requested, with numeric, strictly positive x values."
+          },
+          "y_scale": {
+            "type": "string",
+            "enum": ["linear", "log"],
+            "description": "Y axis scale; defaults to linear. Use log for a requested logarithmic y axis with strictly positive values. For a log-log plot set both scales to log."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Chart type. Use bar for comparisons across text categories on the x axis. Defaults to line when omitted.",
+            "enum": [
+              "line",
+              "scatter",
+              "bar"
+            ]
+          }
+        },
+        "required": [
+          "table_artifact_id"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+# Local secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Generated test plot previews
+/tests/output/
+
+# Python bytecode caches
+__pycache__/
+
+# Local virtual environments and tool caches
+.venv/
+.pytest_cache/
+.ruff_cache/
