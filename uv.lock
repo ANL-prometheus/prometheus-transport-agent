@@ -684,7 +684,7 @@ wheels = [
 ]
 
 [[package]]
-name = "team-5-table-plot-agent"
+name = "prometheus-transport-agent"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

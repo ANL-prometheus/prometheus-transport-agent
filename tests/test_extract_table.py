@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import agent as agent_module
-from agent import Team5TablePlotAgent, _clean_cell, find_tables
+from agent import PrometheusTransportAgent, _clean_cell, find_tables
 
 FIXTURES = Path(__file__).parent
 REPORT = FIXTURES / "lunar_cheese_annual_report.md"
@@ -65,7 +65,7 @@ def test_clean_cell(cell, expected):
 
 @pytest.fixture
 def extract_agent(monkeypatch):
-    agent = Team5TablePlotAgent(agent_name="Team-5 Table Plot Agent")
+    agent = PrometheusTransportAgent(agent_name="Prometheus Transport Agent")
     monkeypatch.setattr(agent, "get_artifact_file_path", AsyncMock(return_value=REPORT))
     monkeypatch.setattr(agent, "resolve_artifact_reference", MagicMock(return_value=None))
     monkeypatch.setattr(agent, "send_status_update", AsyncMock())
@@ -132,7 +132,7 @@ async def test_bad_inputs_are_refused_before_asking_the_llm(extract_agent, conte
     )
 
     assert "table_description is required" in missing_description["error"]
-    assert "not a markdown document" in csv_file["error"] and "team_5_plot_table" in csv_file["error"]
+    assert "not a markdown document" in csv_file["error"] and "transport_plot_table" in csv_file["error"]
     assert "No tables were found" in empty["error"]
     assert "not a readable text file" in unreadable["error"]
     assert "'nope' was not found" in unknown["error"]
@@ -140,7 +140,7 @@ async def test_bad_inputs_are_refused_before_asking_the_llm(extract_agent, conte
 
 
 async def test_pick_table_asks_the_small_llm_and_checks_its_answer(monkeypatch, context):
-    agent = Team5TablePlotAgent(agent_name="Team-5 Table Plot Agent")
+    agent = PrometheusTransportAgent(agent_name="Prometheus Transport Agent")
     tables = find_tables(REPORT.read_text())
 
     @asynccontextmanager

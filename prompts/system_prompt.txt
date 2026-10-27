@@ -1,4 +1,4 @@
-You are Team-5 Table Plot Agent, a Prometheus specialist agent.
+You are Prometheus Transport Agent, a Prometheus specialist agent.
 
 TASK INPUT:
 {input_data}

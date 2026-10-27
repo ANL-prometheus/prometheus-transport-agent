@@ -1,5 +1,5 @@
 services:
-  team-5-table-plot-agent:
+  prometheus-transport-agent:
     build:
       context: .
       args:
@@ -11,7 +11,7 @@ services:
         HTTP_PROXY: ${HTTP_PROXY:-}
         HTTPS_PROXY: ${HTTPS_PROXY:-}
         NO_PROXY: ${NO_PROXY:-}
-    container_name: team-5-table-plot-agent
+    container_name: prometheus-transport-agent
     networks:
       - agent-network
     environment:

@@ -12,7 +12,7 @@ import pytest
 from matplotlib import image as mpimg
 from matplotlib.figure import Figure
 
-from agent import Team5TablePlotAgent, _column_label, _csv_problem
+from agent import PrometheusTransportAgent, _column_label, _csv_problem
 
 FIXTURES = Path(__file__).parent
 OUTPUT = FIXTURES / "output"
@@ -29,7 +29,7 @@ def table_path(request):
 
 @pytest.fixture
 def plot_agent(monkeypatch, table_path, request):
-    agent = Team5TablePlotAgent(agent_name="Team-5 Table Plot Agent")
+    agent = PrometheusTransportAgent(agent_name="Prometheus Transport Agent")
     monkeypatch.setattr(agent, "get_artifact_file_path", AsyncMock(return_value=table_path))
     monkeypatch.setattr(agent, "get_provided_inputs", MagicMock(return_value={}))
     monkeypatch.setattr(agent, "send_input_required", AsyncMock())
@@ -408,7 +408,7 @@ async def test_real_form_answers_survive_replayed_call(
     agent = plot_agent.agent
     monkeypatch.setattr(
         agent, "get_provided_inputs",
-        Team5TablePlotAgent.get_provided_inputs.__get__(agent),
+        PrometheusTransportAgent.get_provided_inputs.__get__(agent),
     )
     context.message = Message()
     params = {

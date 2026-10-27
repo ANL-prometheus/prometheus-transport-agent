@@ -10,7 +10,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Team-5 agent for extracting tables and plotting tabular artifacts.
+"""Prometheus Transport Agent: for now, a placeholder that extracts tables and plots tabular artifacts.
 
 Extracting a table: markdown-it-py finds every table in the document together
 with the caption written above it, and the small LLM picks the one the user
@@ -41,8 +41,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 
-EXTRACT_SKILL = "team_5_extract_table"
-PLOT_SKILL = "team_5_plot_table"
+EXTRACT_SKILL = "transport_extract_table"
+PLOT_SKILL = "transport_plot_table"
 
 # Uploads the extract skill can read as markdown.
 MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt"}
@@ -278,8 +278,8 @@ def _csv_problem(path: Path) -> str:
     return ""
 
 
-class Team5TablePlotAgent(PrometheusAgent):
-    """Team-5 Table Plot Agent."""
+class PrometheusTransportAgent(PrometheusAgent):
+    """Prometheus Transport Agent."""
 
     async def _execute(
         self,
@@ -602,7 +602,7 @@ class Team5TablePlotAgent(PrometheusAgent):
             storage_config = ConnectionConfig.from_env()
         except ValueError:
             return _error("DeepLynx must be configured to publish plot images.")
-        with TemporaryDirectory(prefix="team5-plot-") as directory:
+        with TemporaryDirectory(prefix="transport-plot-") as directory:
             output = Path(directory) / "plot.png"
             figure.savefig(output, format="png", dpi=150)
             artifact = await self.send_deeplynx_artifact(
@@ -629,5 +629,5 @@ class Team5TablePlotAgent(PrometheusAgent):
         }
 
 if __name__ == "__main__":
-    agent = Team5TablePlotAgent(agent_name="Team-5 Table Plot Agent")
+    agent = PrometheusTransportAgent(agent_name="Prometheus Transport Agent")
     agent.run()

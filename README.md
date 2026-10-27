@@ -1,6 +1,8 @@
-# Team-5 Table Plot Agent
+# Prometheus Transport Agent
 
-Extracts and publishes a table that can be plotted.
+The CELS Prometheus transport agent. Responsible for integrating OpenMC into the Genesis Prometheus Platform.
+
+> **Placeholder:** the code here is the hackathon team-5 table extraction and plotting agent, renamed. It is a starting point and will be replaced as this agent is built.
 
 A Prometheus specialist agent that speaks the Agent-to-Agent (A2A) protocol. The
 platform's orchestrator discovers it, routes user requests to it, and renders its
@@ -60,7 +62,7 @@ curl -s -X POST http://localhost:8000 \
         "messageId": "msg-1",
         "role": "user",
         "parts": [{"kind": "text", "text": "{\"input_data\": \"hello\"}"}],
-        "metadata": {"skillId": "team_5_table_plot_analysis"}
+        "metadata": {"skillId": "transport_plot_table"}
       }
     }
   }' | python -m json.tool

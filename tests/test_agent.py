@@ -10,7 +10,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Tests for the Team-5 Table Plot agent's `_execute` logic.
+"""Tests for the Prometheus Transport Agent's `_execute` logic.
 
 Extend these as you implement your agent: every input-validation branch and
 every distinct result shape deserves a test. Run with `uv run pytest`.
@@ -18,13 +18,13 @@ every distinct result shape deserves a test. Run with `uv run pytest`.
 
 from unittest.mock import AsyncMock
 
-from agent import PLOT_SKILL, Team5TablePlotAgent
+from agent import PLOT_SKILL, PrometheusTransportAgent
 
 
-def _make_agent() -> Team5TablePlotAgent:
+def _make_agent() -> PrometheusTransportAgent:
     # agent_card.json is loaded lazily by run()/build_app(), not by the
     # constructor, so unit tests can instantiate the agent directly.
-    return Team5TablePlotAgent(agent_name="Team-5 Table Plot Agent")
+    return PrometheusTransportAgent(agent_name="Prometheus Transport Agent")
 
 
 async def test_execute_returns_success_for_valid_input(context, event_queue):
