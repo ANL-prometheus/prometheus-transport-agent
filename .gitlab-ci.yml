@@ -17,3 +17,20 @@ variables:
   SECRET_DETECTION_ENABLED: 'true'
 secret_detection:
   stage: secret-detection
+
+# Unit tests and lint. No OpenMC needed: the integration test (marked
+# "integration") runs only inside the agent container, so it is skipped here.
+# prometheus_api comes from prometheus_core at PROMETHEUS_CORE_REF; keep that in
+# step with the platform version the team runs.
+unit-tests:
+  stage: test
+  image: python:3.12
+  variables:
+    PROMETHEUS_CORE_REF: devel
+  before_script:
+    - pip install --quiet uv
+  script:
+    - uv sync --locked
+    - uv pip install "prometheus_api @ git+https://github.com/idaholab/prometheus_core.git@${PROMETHEUS_CORE_REF}#subdirectory=sdk"
+    - uv run ruff check .
+    - uv run pytest -m "not integration"

@@ -3,9 +3,6 @@
 .env.*
 !.env.example
 
-# Generated test plot previews
-/tests/output/
-
 # Python bytecode caches
 __pycache__/
 

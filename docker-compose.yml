@@ -12,6 +12,8 @@ services:
         HTTPS_PROXY: ${HTTPS_PROXY:-}
         NO_PROXY: ${NO_PROXY:-}
     container_name: prometheus-transport-agent
+    extra_hosts:
+      - "prometheus.host.internal:host-gateway"
     networks:
       - agent-network
     environment:
@@ -23,8 +25,11 @@ services:
 
       AGENT_SECRET: ${AGENT_SECRET}
       AGENT_SECRET_REQUIRED: ${AGENT_SECRET_REQUIRED:-true}
-      REGISTRY_URL: ${REGISTRY_URL:-http://litellm-proxy:4000}
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      # The platform's agent registry lives in the backend now, as in
+      # prometheus_core/platform/docker-compose.yml. The SDK sends
+      # LITELLM_MASTER_KEY as its registry token; the backend checks AGENT_SECRET.
+      REGISTRY_URL: ${REGISTRY_URL:-http://backend:8000}
+      LITELLM_MASTER_KEY: ${AGENT_SECRET}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
 
@@ -41,25 +46,26 @@ services:
       USER_IDENTITY_AUD: ${USER_IDENTITY_AUD:-prometheus-agents}
       USER_IDENTITY_REQUIRED: ${USER_IDENTITY_REQUIRED:-true}
 
-      # deeplynx environment
+      # DeepLynx configuration required by standard agent execution.
       DEEPLYNX_BASE_URL: ${DEEPLYNX_BASE_URL:-}
       DEEPLYNX_KEY: ${DEEPLYNX_KEY:-}
       DEEPLYNX_SECRET: ${DEEPLYNX_SECRET:-}
+      DEEPLYNX_JWT_TOKEN: ${DEEPLYNX_JWT_TOKEN:-}
       DEEPLYNX_ORG_ID: ${DEEPLYNX_ORG_ID:-}
       DEEPLYNX_PROJECT_ID: ${DEEPLYNX_PROJECT_ID:-}
+      DEEPLYNX_DATA_SOURCE_ID: ${DEEPLYNX_DATA_SOURCE_ID:-}
 
       # LLM configuration. The profile maps the semantic flavors the agent asks
       # for in code onto concrete provider models; `registry` (the default)
-      # routes inference through the platform's LiteLLM proxy. Provider keys are
-      # only read by the profile that references them. There is deliberately no
+      # routes inference through the platform's LiteLLM proxy. Every profile
+      # reads its provider key from LLM_API_KEY. There is deliberately no
       # MODEL_NAME here -- picking the model is the agent's job, not the
       # deployment's.
       LLM_CONFIG_PROFILE: ${LLM_CONFIG_PROFILE:-registry}
       LLM_CONFIG_FILE: ${LLM_CONFIG_FILE:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      AMSC_I2_API_KEY: ${AMSC_I2_API_KEY:-}
-      ASKSAGE_API_KEY: ${ASKSAGE_API_KEY:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      MLFLOW_API_KEY: ${MLFLOW_API_KEY:-}
 
       # Optional runtime tuning. Forwarded as empty when unset; prometheus_api
       # treats empty as "use the default", so the defaults are defined in one
@@ -75,4 +81,26 @@ services:
 
       # Add your own agent-specific variables here (and in .env):
       PYTHONDONTWRITEBYTECODE: 1
+
+      # OpenMC. The library is mounted read-only from the host (volumes below).
+      OPENMC_CROSS_SECTIONS: /nuclear_data/cross_sections.xml
+      NUCLEAR_DATA_LIBRARY: ${NUCLEAR_DATA_LIBRARY:-ENDF/B-VII.1}
+      OMP_NUM_THREADS: ${OMP_NUM_THREADS:-4}
+      OPENMC_RUN_TIMEOUT_S: ${OPENMC_RUN_TIMEOUT_S:-600}
+    volumes:
+      # NUCLEAR_DATA_DIR in .env: a host folder holding an OpenMC HDF5 library with
+      # cross_sections.xml at its top. Change it (and NUCLEAR_DATA_LIBRARY) to switch libraries.
+      - ${NUCLEAR_DATA_DIR:?Set NUCLEAR_DATA_DIR in .env to an OpenMC nuclear data library folder}:/nuclear_data:ro
+    # /healthz is served by the PrometheusAgent base class once uvicorn is up.
+    # It is the deprecated alias of /healthz, used until the pinned base image
+    # includes /healthz.
+    # It does not cover LiteLLM registration, which retries in the background.
+    # The platform requires this on every agent in agents/*/docker-compose.yml.
+    # Reads AGENT_PORT inside the container, so it follows an override.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://localhost:%s/healthz' % os.environ.get('AGENT_PORT', '8000'))"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped

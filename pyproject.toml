@@ -1,12 +1,19 @@
 [project]
 name = "prometheus-transport-agent"
 version = "0.1.0"
-description = "Extracts and publishes a table that can be plotted."
+description = "Runs OpenMC Monte Carlo transport models for the Prometheus platform."
 requires-python = ">=3.12"
 dependencies = [
-    "matplotlib>=3.9",
-    "markdown-it-py>=3.0",  # parses the tables in uploaded markdown
-    "pandas>=2.2",
+    # List only packages YOUR agent code imports directly.
+    #
+    # prometheus_api (and a2a, starlette, uvicorn) are already installed in the
+    # base Docker image — do NOT list them here, or you'll install a second,
+    # possibly conflicting copy.
+    #
+    # Examples:
+    #   "anthropic>=0.18.0",   # if you call Claude directly
+    #   "httpx>=0.26.0",       # if you call external HTTP APIs
+    #   "numpy>=1.26.0",       # if you use NumPy
 ]
 
 [dependency-groups]
@@ -22,6 +29,7 @@ dev = [
 [tool.pytest.ini_options]
 # Async tests do not need @pytest.mark.asyncio.
 asyncio_mode = "auto"
+markers = ["integration: needs OpenMC and nuclear data (run inside the agent container)"]
 testpaths = ["tests"]
 
 [tool.ruff]
