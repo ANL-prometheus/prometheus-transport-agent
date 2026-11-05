@@ -38,6 +38,8 @@ the statepoint (download), the script that ran, a geometry plot, and a JSON summ
   are listed by size and stay in the statepoint. A PNG of the geometry, an x-y
   slice through the centre coloured by material, lets the user check the model the
   orchestrator wrote. A failed plot is reported but never fails the run.
+- **Fixed-source runs** (neutron or photon) work the same way; their results are
+  the tallies and the leakage fraction, with no k-eff.
 - **Errors go back to the orchestrator** with the traceback and the end of OpenMC's
   output, so it can fix the script and try again.
 

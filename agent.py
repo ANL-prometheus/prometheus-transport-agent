@@ -95,6 +95,11 @@ def scrubbed_env(home: Path) -> dict[str, str]:
     return env
 
 
+def _fmt(value: float | None) -> str:
+    """A ± value; None when one batch gives no uncertainty."""
+    return f"{value:.5f}" if value is not None else "n/a (one batch)"
+
+
 def tail(path: Path, chars: int = OUTPUT_TAIL_CHARS) -> str:
     if not path.is_file():
         return ""
@@ -422,17 +427,20 @@ class PrometheusTransportAgent(PrometheusAgent):
             catalog_artifact=True,
         )
 
-        if "keff" in result:
-            message = f"k-eff = {result['keff']:.5f} ± {result['keff_std']:.5f}"
+        if result.get("keff") is not None:
+            message = f"k-eff = {result['keff']:.5f} ± {_fmt(result.get('keff_std'))}"
         else:
             message = f"OpenMC {result.get('run_mode')} run finished"
+        batches = f"{result['batches']} batches"
+        if result.get("inactive") is not None:  # eigenvalue runs only
+            batches += f", {result['inactive']} inactive"
         message += (
-            f" ({result['batches']} batches, {result['inactive']} inactive, "
-            f"{result['particles']} particles/batch, {library or 'default'} data)."
+            f" ({batches}, {result['particles']} particles/batch, "
+            f"{library or 'default'} data)."
         )
         leakage = result.get("leakage_fraction")
-        if leakage and leakage["mean"] > 0:
-            message += f" Leakage fraction {leakage['mean']:.5f} ± {leakage['std_dev']:.5f}."
+        if leakage and (leakage.get("mean") or 0) > 0:
+            message += f" Leakage fraction {leakage['mean']:.5f} ± {_fmt(leakage.get('std_dev'))}."
         if result.get("tallies"):
             message += f" {len(result['tallies'])} tally result(s) included."
         reply = {

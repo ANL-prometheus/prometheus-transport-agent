@@ -27,6 +27,7 @@ The agent reads only ``result.json``; stdout and stderr are captured by the agen
 """
 
 import json
+import math
 import os
 import runpy
 import sys
@@ -147,12 +148,19 @@ def summarize_tally(tally) -> dict:
     return summary
 
 
+def _finite(value) -> float | None:
+    """A float, or None for NaN/inf (e.g. the std. dev. of a single batch), which
+    JSON can't carry."""
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
 def _global_estimators(sp) -> dict:
     """The k-eff estimators and leakage fraction, as {name: {mean, std_dev}}."""
     estimators = {}
     for row in sp.global_tallies:
         name = row["name"].decode() if isinstance(row["name"], bytes) else str(row["name"])
-        estimators[name] = {"mean": float(row["mean"]), "std_dev": float(row["std_dev"])}
+        estimators[name] = {"mean": _finite(row["mean"]), "std_dev": _finite(row["std_dev"])}
     return estimators
 
 
@@ -166,15 +174,16 @@ def summarize(statepoint: Path, workdir: Path, runtime_s: float) -> dict:
             # Statepoint values are NumPy scalars; JSON needs plain Python types.
             "run_mode": str(sp.run_mode),
             "batches": int(sp.n_batches),
-            "inactive": int(sp.n_inactive),
+            # Fixed-source runs have no inactive batches (OpenMC gives None).
+            "inactive": int(sp.n_inactive) if sp.n_inactive is not None else None,
             "particles": int(sp.n_particles),
             "openmc_version": ".".join(str(int(v)) for v in sp.version),
             "statepoint": str(statepoint.relative_to(workdir)),
             "runtime_s": round(runtime_s, 2),
         }
         if sp.run_mode == "eigenvalue" and sp.keff is not None:
-            result["keff"] = float(sp.keff.n)
-            result["keff_std"] = float(sp.keff.s)
+            result["keff"] = _finite(sp.keff.n)
+            result["keff_std"] = _finite(sp.keff.s)
         estimators = _global_estimators(sp)
         if "leakage" in estimators:
             result["leakage_fraction"] = estimators.pop("leakage")
@@ -199,6 +208,45 @@ def _load_model(workdir: Path):
     )
 
 
+# In OpenMC's slice data: a cell with no material, and a point in no cell at all.
+VOID_MATERIAL = -1
+OUTSIDE_GEOMETRY = -2
+VOID_COLOR = (0.92, 0.92, 0.92)  # very pale grey, so void differs from "outside" (white)
+
+
+def _shade_void(model, ax) -> None:
+    """Paint void cells pale grey on Model.plot's image and add "Void" to its legend.
+    Points outside the geometry stay white."""
+    import numpy as np
+    from matplotlib.patches import Patch
+
+    image = ax.images[0]
+    x_min, x_max, y_min, y_max = image.get_extent()
+    rgb = np.array(image.get_array())
+    # The same slice Model.plot drew: same centre, width and pixels. Its z follows
+    # Model.plot's rule: 0 if the geometry is unbounded in x or y, else the centre.
+    box = model.bounding_box
+    xy_bounded = np.all(np.isfinite([box.lower_left[:2], box.upper_right[:2]]))
+    z = float(np.nan_to_num(box.center[2])) if xy_bounded else 0.0
+    id_map, _ = model.slice_data(
+        origin=((x_min + x_max) / 2, (y_min + y_max) / 2, z),
+        width=(x_max - x_min, y_max - y_min),
+        pixels=(rgb.shape[1], rgb.shape[0]),
+        basis="xy",
+        include_properties=False,
+    )
+    void = (id_map[..., 2] == VOID_MATERIAL) & (id_map[..., 0] != OUTSIDE_GEOMETRY)
+    if not void.any():
+        return
+    rgb[void] = VOID_COLOR
+    image.set_data(rgb)
+    legend = ax.get_legend()
+    handles = list(legend.legend_handles) if legend else []
+    handles.append(Patch(color=VOID_COLOR, label="Void"))
+    # Model.plot's own legend placement.
+    ax.legend(handles=handles, bbox_to_anchor=(1.05, 1), loc=2, borderaxespad=0.0)
+
+
 def plot_geometry(workdir: Path) -> str:
     """Draw an x-y slice through the geometry's centre, coloured by material, with a
     legend. Returns the file name."""
@@ -218,6 +266,7 @@ def plot_geometry(workdir: Path) -> str:
         ax = model.plot(
             basis="xy", pixels=PLOT_PIXELS, color_by="material", colors=colors, legend=True
         )
+        _shade_void(model, ax)
     ax.set_title("Geometry, x-y slice (coloured by material)")
     ax.figure.savefig(workdir / PLOT, dpi=100, bbox_inches="tight")
     plt.close(ax.figure)

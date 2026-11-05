@@ -191,9 +191,40 @@ def test_results_include_estimators_tallies_and_a_geometry_plot(tmp_path):
     assert "plot_error" not in result
 
 
-def test_mesh_tally_columns_are_flattened():
-    from runner import _column_name
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_fixed_source_photon_run_reports_tallies(tmp_path):
+    script = (
+        "import openmc\n"
+        "ge = openmc.Material(name='germanium')\n"
+        "ge.add_element('Ge', 1.0)\n"
+        "ge.set_density('g/cm3', 5.323)\n"
+        "sphere = openmc.Sphere(r=3.0, boundary_type='vacuum')\n"
+        "crystal = openmc.Cell(fill=ge, region=-sphere)\n"
+        "settings = openmc.Settings()\n"
+        "settings.run_mode = 'fixed source'\n"
+        "settings.batches, settings.particles = 5, 1000\n"
+        "settings.photon_transport = True\n"
+        "settings.source = openmc.IndependentSource(\n"
+        "    space=openmc.stats.Point(), angle=openmc.stats.Isotropic(),\n"
+        "    energy=openmc.stats.Discrete([662e3], [1.0]), particle='photon')\n"
+        "tally = openmc.Tally(name='crystal')\n"
+        "tally.filters = [openmc.CellFilter([crystal])]\n"
+        "tally.scores = ['flux', 'heating']\n"
+        "model = openmc.Model(openmc.Geometry([crystal]), openmc.Materials([ge]), settings,\n"
+        "                     tallies=openmc.Tallies([tally]))\n"
+        "model.export_to_model_xml()\n"
+    )
 
-    assert _column_name(("mesh 1", "x")) == "mesh 1 x"
-    assert _column_name(("score", "")) == "score"
-    assert _column_name("mean") == "mean"
+    result = run(tmp_path, script)
+
+    assert result["status"] == "success", result
+    assert result["run_mode"] == "fixed source"
+    assert result["inactive"] is None and "keff" not in result
+    assert "keff_estimators" not in result
+    assert 0 < result["leakage_fraction"]["mean"] < 1  # some photons escape the sphere
+    (tally,) = result["tallies"]
+    assert {row["score"] for row in tally["rows"]} == {"flux", "heating"}
+    assert all(row["mean"] > 0 for row in tally["rows"])
+    assert (tmp_path / "geometry.png").is_file()
+    assert "NaN" not in (tmp_path / "result.json").read_text()

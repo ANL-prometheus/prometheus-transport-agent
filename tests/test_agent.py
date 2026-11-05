@@ -131,6 +131,30 @@ async def test_a_failed_plot_is_reported_without_failing_the_run(
     assert len(agent.uploads) == 2  # statepoint and script only
 
 
+FIXED_SOURCE = """
+(work / "statepoint.5.h5").write_bytes(b"HDF")
+(work / "result.json").write_text(json.dumps({
+    "status": "success", "run_mode": "fixed source", "batches": 5, "inactive": None,
+    "particles": 1000, "openmc_version": "0.16.0", "statepoint": "statepoint.5.h5",
+    "runtime_s": 0.4, "leakage_fraction": {"mean": 0.6, "std_dev": None},
+    "tallies": [{"id": 1, "name": "crystal", "n_rows": 1,
+                 "rows": [{"score": "heating", "mean": 1.5e5, "std. dev.": 2e3}]}]}))
+"""
+
+
+async def test_fixed_source_run_reports_its_tallies(agent, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, FIXED_SOURCE))
+
+    result = await agent._execute({"script": PINCELL}, context, event_queue)
+
+    assert result["status"] == "success", result
+    assert result["message"].startswith("OpenMC fixed source run finished (5 batches, 1000")
+    assert "inactive" not in result["message"] and "k-eff" not in result["message"]
+    assert "Leakage fraction 0.60000 ± n/a" in result["message"]
+    assert result["tallies"][0]["rows"][0]["score"] == "heating"
+    assert "keff" not in result
+
+
 async def test_script_error_is_returned_for_a_retry(agent, monkeypatch, tmp_path, context, event_queue):
     body = """
     (work / "result.json").write_text(json.dumps(
