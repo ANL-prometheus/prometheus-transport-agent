@@ -11,12 +11,17 @@ exported and the script stops there. The runner then checks the run's size
 against OPENMC_MAX_PARTICLE_HISTORIES, runs OpenMC itself, and writes
 ``result.json`` next to the script:
 
-    {"status": "success", "keff": 1.16, "keff_std": 0.0005, "statepoint": "...", ...}
+    {"status": "success", "keff": 1.16, "keff_std": 0.0005, "statepoint": "...",
+     "estimators": {...}, "tallies": [...], "geometry_plot": "geometry.png", ...}
     {"status": "error", "error": "...", "stage": "script" | "budget" | "openmc" | "statepoint"}
 
 The size check is a guard against oversized requests, not a security boundary:
 a script can still start OpenMC some other way. The agent's wall-clock limit
 bounds those runs.
+
+After the run it also draws an x-y slice of the geometry (``geometry.png``),
+coloured by material. A failed plot is reported in ``plot_error`` and never fails
+the run.
 
 The agent reads only ``result.json``; stdout and stderr are captured by the agent.
 """
@@ -27,12 +32,18 @@ import runpy
 import sys
 import time
 import traceback
+import warnings
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 SCRIPT = "model.py"
 RESULT = "result.json"
 INPUT_FILES = ("model.xml", "settings.xml")
+PLOT = "geometry.png"
+PLOT_PIXELS = (600, 600)
+# Tallies larger than this are summarized by size only; the statepoint has them all.
+MAX_TALLY_ROWS = 50
+MAX_TALLIES = 20
 
 
 class RunRequested(Exception):
@@ -105,6 +116,46 @@ def check_budget(workdir: Path) -> str | None:
     )
 
 
+def _column_name(column) -> str:
+    # Mesh filters give two-level columns such as ("mesh 1", "x").
+    if isinstance(column, tuple):
+        return " ".join(str(part) for part in column if part)
+    return str(column)
+
+
+def summarize_tally(tally) -> dict:
+    """One tally's description, plus its values when it is small."""
+    summary = {
+        "id": int(tally.id),
+        "name": tally.name or "",
+        "scores": [str(s) for s in tally.scores],
+        "nuclides": [str(n) for n in tally.nuclides],
+        "filters": [type(f).__name__ for f in tally.filters],
+    }
+    try:
+        df = tally.get_pandas_dataframe()
+        df.columns = [_column_name(c) for c in df.columns]
+        summary["n_rows"] = len(df)
+        if len(df) <= MAX_TALLY_ROWS:
+            summary["rows"] = json.loads(df.to_json(orient="records"))
+        else:
+            summary["note"] = (
+                f"{len(df)} rows: too many to list; read them from the statepoint."
+            )
+    except Exception as exc:  # an odd filter shouldn't lose the whole result
+        summary["error"] = f"Could not read this tally: {exc}"
+    return summary
+
+
+def _global_estimators(sp) -> dict:
+    """The k-eff estimators and leakage fraction, as {name: {mean, std_dev}}."""
+    estimators = {}
+    for row in sp.global_tallies:
+        name = row["name"].decode() if isinstance(row["name"], bytes) else str(row["name"])
+        estimators[name] = {"mean": float(row["mean"]), "std_dev": float(row["std_dev"])}
+    return estimators
+
+
 def summarize(statepoint: Path, workdir: Path, runtime_s: float) -> dict:
     """The numbers the agent returns, read from one statepoint file."""
     import openmc
@@ -124,7 +175,53 @@ def summarize(statepoint: Path, workdir: Path, runtime_s: float) -> dict:
         if sp.run_mode == "eigenvalue" and sp.keff is not None:
             result["keff"] = float(sp.keff.n)
             result["keff_std"] = float(sp.keff.s)
+        estimators = _global_estimators(sp)
+        if "leakage" in estimators:
+            result["leakage_fraction"] = estimators.pop("leakage")
+        if sp.run_mode == "eigenvalue":
+            result["keff_estimators"] = estimators
+        tallies = list(sp.tallies.values())
+        result["tallies"] = [summarize_tally(t) for t in tallies[:MAX_TALLIES]]
+        if len(tallies) > MAX_TALLIES:
+            result["tallies_omitted"] = len(tallies) - MAX_TALLIES
     return result
+
+
+def _load_model(workdir: Path):
+    import openmc
+
+    if (workdir / "model.xml").is_file():
+        return openmc.Model.from_model_xml(workdir / "model.xml")
+    return openmc.Model.from_xml(
+        geometry=workdir / "geometry.xml",
+        materials=workdir / "materials.xml",
+        settings=workdir / "settings.xml",
+    )
+
+
+def plot_geometry(workdir: Path) -> str:
+    """Draw an x-y slice through the geometry's centre, coloured by material, with a
+    legend. Returns the file name."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    with warnings.catch_warnings():
+        # Reloading the model re-uses the IDs the script already created.
+        warnings.simplefilter("ignore")
+        model = _load_model(workdir)
+        materials = model.materials or model.geometry.get_all_materials().values()
+        # OpenMC takes RGB as 0-255 integers; matplotlib's palettes are 0-1 floats.
+        palette = [tuple(round(255 * c) for c in rgb) for rgb in plt.get_cmap("tab20").colors]
+        colors = {m: palette[i % len(palette)] for i, m in enumerate(materials)}
+        ax = model.plot(
+            basis="xy", pixels=PLOT_PIXELS, color_by="material", colors=colors, legend=True
+        )
+    ax.set_title("Geometry, x-y slice (coloured by material)")
+    ax.figure.savefig(workdir / PLOT, dpi=100, bbox_inches="tight")
+    plt.close(ax.figure)
+    return PLOT
 
 
 def main(workdir: Path) -> int:
@@ -167,9 +264,14 @@ def main(workdir: Path) -> int:
     if statepoint is None:
         return _error(workdir, "openmc", "OpenMC finished but wrote no statepoint file.")
     try:
-        return _write(workdir, summarize(statepoint, workdir, time.monotonic() - start))
+        result = summarize(statepoint, workdir, time.monotonic() - start)
     except Exception:
         return _error(workdir, "statepoint", traceback.format_exc(limit=4))
+    try:
+        result["geometry_plot"] = plot_geometry(workdir)
+    except Exception as exc:
+        result["plot_error"] = f"{type(exc).__name__}: {exc}"
+    return _write(workdir, result)
 
 
 if __name__ == "__main__":

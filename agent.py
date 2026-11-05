@@ -383,6 +383,16 @@ class PrometheusTransportAgent(PrometheusAgent):
             description="The OpenMC model script that was run",
             mime_type="text/x-python",
         )
+        plot_ref = None
+        plot_path = workdir / result["geometry_plot"] if result.get("geometry_plot") else None
+        if plot_path and plot_path.is_file():
+            plot_ref = await self._upload(
+                context,
+                event_queue,
+                path=plot_path,
+                description="Geometry: x-y slice through the centre, coloured by material",
+                mime_type="image/png",
+            )
 
         summary = {
             key: result.get(key)
@@ -395,7 +405,12 @@ class PrometheusTransportAgent(PrometheusAgent):
                 "particles",
                 "openmc_version",
                 "runtime_s",
+                "keff_estimators",
+                "leakage_fraction",
+                "tallies",
+                "tallies_omitted",
             )
+            if key in result
         }
         summary["nuclear_data_library"] = library
         summary_id = await self.send_json_artifact(
@@ -415,7 +430,12 @@ class PrometheusTransportAgent(PrometheusAgent):
             f" ({result['batches']} batches, {result['inactive']} inactive, "
             f"{result['particles']} particles/batch, {library or 'default'} data)."
         )
-        return {
+        leakage = result.get("leakage_fraction")
+        if leakage and leakage["mean"] > 0:
+            message += f" Leakage fraction {leakage['mean']:.5f} ± {leakage['std_dev']:.5f}."
+        if result.get("tallies"):
+            message += f" {len(result['tallies'])} tally result(s) included."
+        reply = {
             "status": "success",
             "message": message,
             **summary,
@@ -423,6 +443,11 @@ class PrometheusTransportAgent(PrometheusAgent):
             "script_artifact_id": script_ref.artifact_id,
             "summary_artifact_id": summary_id,
         }
+        if plot_ref is not None:
+            reply["geometry_plot_artifact_id"] = plot_ref.artifact_id
+        elif result.get("plot_error"):
+            reply["plot_error"] = result["plot_error"]
+        return reply
 
     async def _upload(
         self,

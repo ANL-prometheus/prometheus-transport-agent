@@ -155,3 +155,45 @@ def test_model_run_over_budget_is_refused_before_running(tmp_path, monkeypatch):
 
     assert result["stage"] == "budget"
     assert not list(tmp_path.glob("statepoint.*.h5"))
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_results_include_estimators_tallies_and_a_geometry_plot(tmp_path):
+    script = (
+        "import openmc, openmc.examples\n"
+        "model = openmc.examples.pwr_pin_cell()\n"
+        "model.settings.batches, model.settings.inactive, model.settings.particles = 20, 5, 1000\n"
+        "spectrum = openmc.Tally(name='spectrum')\n"
+        "spectrum.filters = [openmc.EnergyFilter([0.0, 0.625, 2e7])]\n"
+        "spectrum.scores = ['flux', 'fission']\n"
+        "mesh = openmc.RegularMesh()\n"
+        "mesh.lower_left, mesh.upper_right, mesh.dimension = (-0.63, -0.63), (0.63, 0.63), (20, 20)\n"
+        "flux_map = openmc.Tally(name='flux map')\n"
+        "flux_map.filters = [openmc.MeshFilter(mesh)]\n"
+        "flux_map.scores = ['flux']\n"
+        "model.tallies = [spectrum, flux_map]\n"
+        "model.export_to_model_xml()\n"
+    )
+
+    result = run(tmp_path, script)
+
+    assert result["status"] == "success", result
+    assert set(result["keff_estimators"]) == {"k-collision", "k-absorption", "k-tracklength"}
+    assert result["leakage_fraction"]["mean"] == 0.0  # reflective pin cell
+    spectrum, flux_map = result["tallies"]
+    assert spectrum["name"] == "spectrum" and spectrum["n_rows"] == 4
+    assert {row["score"] for row in spectrum["rows"]} == {"flux", "fission"}
+    assert all(row["mean"] > 0 for row in spectrum["rows"])
+    assert flux_map["n_rows"] == 400 and "rows" not in flux_map  # too big to list
+    assert result["geometry_plot"] == "geometry.png"
+    assert (tmp_path / "geometry.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert "plot_error" not in result
+
+
+def test_mesh_tally_columns_are_flattened():
+    from runner import _column_name
+
+    assert _column_name(("mesh 1", "x")) == "mesh 1 x"
+    assert _column_name(("score", "")) == "score"
+    assert _column_name("mean") == "mean"

@@ -22,7 +22,7 @@ Orchestrator (LLM) ── writes an OpenMC Python script ──► skill transpo
   │
   ▼
 Reply: "k-eff = 1.16054 ± 0.00056 (...)", plus artifacts stored in DeepLynx:
-the statepoint (download), the script that ran, and a JSON summary
+the statepoint (download), the script that ran, a geometry plot, and a JSON summary
 ```
 
 - **One skill, `transport_run_openmc`**. Its only input is `script`: a complete
@@ -32,6 +32,12 @@ the statepoint (download), the script that ran, and a JSON summary
 - **The agent runs OpenMC itself.** If the script calls `model.run()` or
   `openmc.run()`, the model is exported and the script stops there; code after the
   call does not run.
+- **What comes back:** k-eff ± σ, the three k-eff estimators (collision,
+  absorption, track-length), the leakage fraction, and every tally in the model.
+  Tallies of up to 50 rows include their values; larger ones (e.g. mesh tallies)
+  are listed by size and stay in the statepoint. A PNG of the geometry, an x-y
+  slice through the centre coloured by material, lets the user check the model the
+  orchestrator wrote. A failed plot is reported but never fails the run.
 - **Errors go back to the orchestrator** with the traceback and the end of OpenMC's
   output, so it can fix the script and try again.
 
@@ -168,7 +174,7 @@ DAGMC, MPI), a shared prebuilt image, and how a shared deployment provides the d
 | File | Purpose |
 |---|---|
 | `agent.py` | The agent: validation, the run queue, running `runner.py`, uploading artifacts, the reply. |
-| `runner.py` | Runs inside OpenMC's Python: runs the script, checks the run's size, runs OpenMC, writes `result.json`. Never imports `prometheus_api`. |
+| `runner.py` | Runs inside OpenMC's Python: runs the script, checks the run's size, runs OpenMC, summarizes the statepoint and tallies, plots the geometry, writes `result.json`. Never imports `prometheus_api`. |
 | `agent_card.json` | The skill and its instructions for the orchestrator. |
 | `Dockerfile` | The platform base image plus OpenMC and the `openmc` user. |
 | `docker-compose.yml` | The container: settings, nuclear data mount, healthcheck. |

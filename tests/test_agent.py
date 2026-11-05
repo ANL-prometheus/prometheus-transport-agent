@@ -76,11 +76,59 @@ async def test_success_returns_keff_and_artifacts(agent, monkeypatch, tmp_path, 
     assert result["statepoint_artifact_id"] == "art-1"
     assert result["script_artifact_id"] == "art-2"
     assert result["summary_artifact_id"] == "summary-1"
-    statepoint, script = agent.uploads
+    statepoint, script = agent.uploads  # no plot without one from the runner
+    assert "geometry_plot_artifact_id" not in result
     assert statepoint["mime_type"] == "application/octet-stream"  # x-hdf5 would open as a mesh
     assert statepoint["data"] == b"HDF"
     assert script["mime_type"] == "text/x-python"
     assert script["data"].decode() == PINCELL
+
+
+SUCCESS_WITH_EXTRAS = """
+(work / "statepoint.20.h5").write_bytes(b"HDF")
+(work / "geometry.png").write_bytes(b"PNG")
+(work / "result.json").write_text(json.dumps({
+    "status": "success", "run_mode": "eigenvalue", "keff": 1.0, "keff_std": 0.001,
+    "batches": 20, "inactive": 5, "particles": 1000, "openmc_version": "0.16.0",
+    "statepoint": "statepoint.20.h5", "runtime_s": 1.2,
+    "keff_estimators": {"k-collision": {"mean": 1.001, "std_dev": 0.002}},
+    "leakage_fraction": {"mean": 0.25, "std_dev": 0.001},
+    "tallies": [{"id": 1, "name": "flux", "n_rows": 1,
+                 "rows": [{"score": "flux", "mean": 2.0, "std. dev.": 0.1}]}],
+    "geometry_plot": "geometry.png"}))
+"""
+
+
+async def test_success_includes_tallies_estimators_and_the_geometry_plot(
+    agent, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, SUCCESS_WITH_EXTRAS))
+
+    result = await agent._execute({"script": PINCELL}, context, event_queue)
+
+    assert result["status"] == "success", result
+    assert result["keff_estimators"]["k-collision"]["mean"] == 1.001
+    assert result["leakage_fraction"]["mean"] == 0.25
+    assert result["tallies"][0]["rows"][0]["mean"] == 2.0
+    assert "Leakage fraction 0.25000" in result["message"]
+    assert "1 tally result(s)" in result["message"]
+    plot = agent.uploads[2]
+    assert plot["mime_type"] == "image/png" and plot["data"] == b"PNG"
+    assert result["geometry_plot_artifact_id"] == "art-3"
+
+
+async def test_a_failed_plot_is_reported_without_failing_the_run(
+    agent, monkeypatch, tmp_path, context, event_queue
+):
+    body = SUCCESS.replace('"runtime_s": 1.2}', '"runtime_s": 1.2, "plot_error": "ValueError: no"}')
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, body))
+
+    result = await agent._execute({"script": PINCELL}, context, event_queue)
+
+    assert result["status"] == "success", result
+    assert result["plot_error"] == "ValueError: no"
+    assert "geometry_plot_artifact_id" not in result
+    assert len(agent.uploads) == 2  # statepoint and script only
 
 
 async def test_script_error_is_returned_for_a_retry(agent, monkeypatch, tmp_path, context, event_queue):
