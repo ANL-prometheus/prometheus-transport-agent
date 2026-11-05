@@ -81,3 +81,77 @@ def test_pincell_runs_and_reports_keff(tmp_path):
     # Reference with ENDF/B-VII.1: 1.16054 ± 0.00056 (150 x 20,000). Loose check: tiny run.
     assert abs(result["keff"] - 1.16054) < 5 * result["keff_std"] + 0.002
     assert (tmp_path / result["statepoint"]).is_file()
+
+
+SETTINGS_XML = """<?xml version='1.0' encoding='utf-8'?>
+<settings><run_mode>eigenvalue</run_mode><particles>{particles}</particles>
+<batches>{batches}</batches><inactive>10</inactive></settings>
+"""
+
+
+def write_settings(particles: int, batches: int) -> str:
+    """A script that writes settings.xml by hand, so no OpenMC is needed."""
+    xml = SETTINGS_XML.format(particles=particles, batches=batches)
+    return f"from pathlib import Path\nPath('settings.xml').write_text({xml!r})\n"
+
+
+def test_oversized_run_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENMC_MAX_PARTICLE_HISTORIES", "1000000")
+
+    result = run(tmp_path, write_settings(particles=100_000, batches=100))
+
+    assert result["status"] == "error" and result["stage"] == "budget"
+    assert "10,000,000 particle histories" in result["error"]
+    assert "the limit is 1,000,000" in result["error"]
+
+
+def test_budget_reads_settings_inside_model_xml(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENMC_MAX_PARTICLE_HISTORIES", "1000")
+    xml = "<model>" + SETTINGS_XML.format(particles=500, batches=10).split("?>", 1)[1] + "</model>"
+    (tmp_path / "model.xml").write_text(xml)
+
+    assert "5,000 particle histories" in runner.check_budget(tmp_path)
+
+
+def test_runs_within_the_budget_pass(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENMC_MAX_PARTICLE_HISTORIES", "1000000")
+    (tmp_path / "settings.xml").write_text(SETTINGS_XML.format(particles=1000, batches=100))
+
+    assert runner.check_budget(tmp_path) is None
+
+
+def test_zero_budget_means_no_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENMC_MAX_PARTICLE_HISTORIES", "0")
+    (tmp_path / "settings.xml").write_text(SETTINGS_XML.format(particles=10**7, batches=10**3))
+
+    assert runner.check_budget(tmp_path) is None
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_model_run_in_the_script_is_run_by_the_runner(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENMC_MAX_PARTICLE_HISTORIES", "1000000")
+    script = (
+        "import openmc.examples\n"
+        "model = openmc.examples.pwr_pin_cell()\n"
+        "model.settings.batches, model.settings.inactive, model.settings.particles = 20, 5, 1000\n"
+        "model.run()\n"
+        "raise RuntimeError('not reached: model.run() hands the run to the runner')\n"
+    )
+
+    result = run(tmp_path, script)
+
+    assert result["status"] == "success", result
+    assert (tmp_path / "model.xml").is_file()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_model_run_over_budget_is_refused_before_running(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENMC_MAX_PARTICLE_HISTORIES", "500")  # the example is 10 x 100
+    script = "import openmc.examples\nopenmc.examples.pwr_pin_cell().run()\n"
+
+    result = run(tmp_path, script)
+
+    assert result["stage"] == "budget"
+    assert not list(tmp_path.glob("statepoint.*.h5"))

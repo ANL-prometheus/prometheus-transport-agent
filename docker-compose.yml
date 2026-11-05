@@ -87,6 +87,12 @@ services:
       NUCLEAR_DATA_LIBRARY: ${NUCLEAR_DATA_LIBRARY:-ENDF/B-VII.1}
       OMP_NUM_THREADS: ${OMP_NUM_THREADS:-4}
       OPENMC_RUN_TIMEOUT_S: ${OPENMC_RUN_TIMEOUT_S:-600}
+      # Sharing the container's CPUs: runs take turns (see agent.py and .env.example).
+      OPENMC_MAX_CONCURRENT_RUNS: ${OPENMC_MAX_CONCURRENT_RUNS:-1}
+      OPENMC_MAX_QUEUED_RUNS: ${OPENMC_MAX_QUEUED_RUNS:-4}
+      OPENMC_MAX_RUNS_PER_USER: ${OPENMC_MAX_RUNS_PER_USER:-2}
+      OPENMC_MAX_PARTICLE_HISTORIES: ${OPENMC_MAX_PARTICLE_HISTORIES:-10000000}
+      OPENMC_BACKGROUND_AFTER_S: ${OPENMC_BACKGROUND_AFTER_S:-60}
     volumes:
       # NUCLEAR_DATA_DIR in .env: a host folder holding an OpenMC HDF5 library with
       # cross_sections.xml at its top. Change it (and NUCLEAR_DATA_LIBRARY) to switch libraries.

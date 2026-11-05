@@ -1,186 +1,190 @@
 # Prometheus Transport Agent
 
-The CELS Prometheus transport agent. Responsible for integrating OpenMC into the Genesis Prometheus Platform.
+The CELS Prometheus transport agent: it brings the [OpenMC](https://docs.openmc.org)
+Monte Carlo particle transport code to the Genesis Prometheus platform.
 
-> **Placeholder:** the code here is the hackathon team-5 table extraction and plotting agent, renamed. It is a starting point and will be replaced as this agent is built.
+**Status:** minimal agent (task 14.2.1). It runs an OpenMC model given as a Python
+script and returns k-eff with its uncertainty. It has no model-building skills yet:
+the platform's orchestrator (an LLM) writes the script from the user's request.
 
-A Prometheus specialist agent that speaks the Agent-to-Agent (A2A) protocol. The
-platform's orchestrator discovers it, routes user requests to it, and renders its
-responses in the Prometheus web UI.
+## How it works
+
+```
+User in the Prometheus chat: "Compute k-eff of a PWR pin cell"
+  │
+  ▼
+Orchestrator (LLM) ── writes an OpenMC Python script ──► skill transport_run_openmc(script)
+                                                              │
+  This agent's container ◄────────────────────────────────────┘
+    agent.py   validates the request, waits for a free run slot, runs runner.py
+    runner.py  (OpenMC's own Python) runs the script, checks the run's size,
+               runs OpenMC, and summarizes the statepoint
+  │
+  ▼
+Reply: "k-eff = 1.16054 ± 0.00056 (...)", plus artifacts stored in DeepLynx:
+the statepoint (download), the script that ran, and a JSON summary
+```
+
+- **One skill, `transport_run_openmc`**. Its only input is `script`: a complete
+  OpenMC Python script that builds the model and ends with
+  `model.export_to_model_xml()`. The card's `usage_notes` tell the orchestrator how
+  to write it.
+- **The agent runs OpenMC itself.** If the script calls `model.run()` or
+  `openmc.run()`, the model is exported and the script stops there; code after the
+  call does not run.
+- **Errors go back to the orchestrator** with the traceback and the end of OpenMC's
+  output, so it can fix the script and try again.
+
+### Isolation
+
+The script is code written by an LLM, so each run is kept away from the agent:
+
+- It runs in a separate process, as the unprivileged `openmc` user, in a fresh
+  temporary folder that is deleted afterwards.
+- Its environment holds only `PATH`, `HOME`, `MPLBACKEND`, `OMP_NUM_THREADS`,
+  `OPENMC_CROSS_SECTIONS` and `OPENMC_MAX_PARTICLE_HISTORIES`: no platform, DeepLynx
+  or LLM secrets.
+- It is stopped after `OPENMC_RUN_TIMEOUT_S` (600 s by default).
+
+**Not yet isolated:** the script can still reach the network, and it shares the
+container's CPU and memory. Fix both before deploying on a shared server.
+
+### Sharing the CPUs
+
+Every run happens inside this one container, so runs take turns:
+
+- **Runs at once:** at most `OPENMC_MAX_CONCURRENT_RUNS` (default 1, which suits
+  4 CPUs with 4 threads per run). Later runs wait in line, first come first
+  served, and the user sees how many runs are ahead.
+- **Queue length:** at most `OPENMC_MAX_QUEUED_RUNS` (default 4) runs wait. Beyond
+  that, requests are refused with "queue is full".
+- **Per user:** at most `OPENMC_MAX_RUNS_PER_USER` (default 2) running or waiting.
+- **Run size:** runs larger than `OPENMC_MAX_PARTICLE_HISTORIES` (particles ×
+  batches, default 10,000,000) are refused before OpenMC starts. This guards
+  against oversized requests; it is not a security boundary.
+- **Long runs go to the background:** a run that has to wait, or runs longer than
+  `OPENMC_BACKGROUND_AFTER_S` (default 60 s), is declared long-running. The
+  orchestrator can then give the chat back to the user and deliver the result
+  when it's ready.
+
+## Requirements
+
+- **The Prometheus platform** ([prometheus_core](https://github.com/idaholab/prometheus_core),
+  `devel` branch), running locally with `LOCAL_SDK=true` so its `prometheus_api:local`
+  base image exists.
+- **DeepLynx**, which stores the artifacts.
+- **An OpenMC nuclear data library** in HDF5 format: a folder with
+  `cross_sections.xml` at its top. Official libraries (ENDF/B-VII.1, ENDF/B-VIII.0,
+  JEFF-3.3, …) are listed at <https://openmc.org/data/>. The folder must be
+  readable by others (`chmod -R o+rX <folder>`), because models run as an
+  unprivileged user.
+
+OpenMC itself does not need to be installed: the image includes it (see below).
+
+## Setup
+
+```bash
+cp .env.example .env
+```
+
+Fill in `.env`:
+
+| Setting | Value |
+|---|---|
+| `AGENT_SECRET`, `REDIS_PASSWORD` | Same as in `prometheus_core/platform/.env`. |
+| `LLM_CONFIG_PROFILE`, `LLM_API_KEY` | Same as the platform (AskSage: `anl_asksage`). |
+| `DEEPLYNX_*` | Your DeepLynx key and secret, and its organization, project and data source IDs. Set `DEEPLYNX_DATA_SOURCE_ID`: left empty, the agent crashes. For local DeepLynx, `DEEPLYNX_BASE_URL=http://prometheus.host.internal:5000/api/v1/`. |
+| `NUCLEAR_DATA_DIR` | The nuclear data folder on this machine. Required. |
+| `NUCLEAR_DATA_LIBRARY` | The library's name, reported with every result (e.g. `ENDF/B-VII.1`). |
+
+The optional limits above (concurrency, queue, size, timeout, threads) are listed
+at the end of `.env.example`.
+
+## Run
+
+Start the platform first (`make up` in `prometheus_core/platform/`), then here:
+
+```bash
+make up          # build and start (detached); the first build takes a few minutes
+make logs        # follow the agent's log
+make down        # stop it
+```
+
+Rebuild with `make up` after changing `agent.py`, `runner.py` or
+`agent_card.json`; only the last image layer is rebuilt. Start a new chat
+afterwards, so the orchestrator sees the updated card.
+
+### Try it
+
+In a new conversation at <http://localhost:5150>:
+
+- *"Use OpenMC to compute k-eff of the OpenMC example PWR pin cell
+  (openmc.examples.pwr_pin_cell)."* With ENDF/B-VII.1, expect about **1.1605**: the
+  reference is 1.16054 ± 0.00056 (150 batches, 20 inactive, 20,000 particles).
+- *"What's k-eff of a UO2 PWR pincell at 3% enrichment?"* Here the orchestrator
+  writes the whole model; check the script artifact to see what it built.
+
+## Tests
+
+```bash
+uv sync
+uv pip install -e ../prometheus_core/sdk   # prometheus_api, matching your platform
+uv run pytest                              # unit tests; no OpenMC needed
+uv run ruff check .
+```
+
+The unit tests replace `runner.py` with small fakes. The `integration` tests run
+real OpenMC, so they run inside the agent image. After `make up` (or a build):
+
+```bash
+docker run --rm -v "$PWD":/src -w /src -v "$NUCLEAR_DATA_DIR":/nuclear_data:ro \
+    -e OPENMC_CROSS_SECTIONS=/nuclear_data/cross_sections.xml \
+    -e PATH=/opt/openmc/bin:/usr/bin:/bin -e PYTHONPATH=/src \
+    --entrypoint sh prometheus_transport_agent-prometheus-transport-agent -c \
+    '/opt/openmc/bin/python -m pip install -q pytest &&
+     /opt/openmc/bin/python -m pytest -p no:cacheprovider --noconftest tests/test_runner.py'
+```
+
+GitLab CI runs the unit tests and lint on every push (`unit-tests` in
+`.gitlab-ci.yml`), installing `prometheus_api` from `prometheus_core` at
+`PROMETHEUS_CORE_REF` (`devel`).
+
+## How OpenMC and the nuclear data get into the container
+
+- **OpenMC:** the `Dockerfile` installs OpenMC 0.16.0 from conda-forge (the build
+  without DAGMC or MPI) into its own environment at `/opt/openmc`. The agent runs on
+  the base image's Python; only `runner.py` uses `/opt/openmc/bin/python`, which
+  keeps conda's libraries away from `prometheus_api`. Don't put `/opt/openmc/bin` on
+  the global `PATH`.
+- **Nuclear data:** `docker-compose.yml` mounts `NUCLEAR_DATA_DIR` read-only at
+  `/nuclear_data` and sets `OPENMC_CROSS_SECTIONS=/nuclear_data/cross_sections.xml`.
+  The image itself contains no data.
+
+Both are under discussion: building OpenMC from source (any version or branch,
+DAGMC, MPI), a shared prebuilt image, and how a shared deployment provides the data.
 
 ## Files
 
 | File | Purpose |
-|------|---------|
-| `agent.py` | Your code. Subclass of `PrometheusAgent`; implements `_execute`. |
-| `agent_card.json` | Declares the agent's name, description, and skills. The orchestrator reads this to decide when to route to you. |
-| `prompts/` | Prompt template files loaded by your agent code when prompts get too large for `agent.py`. |
-| `workflows/` | Optional agent-owned workflow definitions inserted into the served agent card. |
-| `pyproject.toml` | Extra Python dependencies your code imports directly. |
-| `Dockerfile` | Builds the image from the pinned `prometheus_api` base image. |
-| `docker-compose.yml` | Common service definition for containerized runs. |
-| `docker-compose.net_internal.yml` | Default network include for joining the platform Docker network. |
-| `docker-compose.net_external.yml` | Network include for exposing the agent port outside Docker. |
-| `Makefile` | Convenience wrapper around `docker compose` (`make up`, `make up-fg`, `make down`, `make logs`). |
-| `.env.example` | Template for `.env` — copy and fill in real values. |
+|---|---|
+| `agent.py` | The agent: validation, the run queue, running `runner.py`, uploading artifacts, the reply. |
+| `runner.py` | Runs inside OpenMC's Python: runs the script, checks the run's size, runs OpenMC, writes `result.json`. Never imports `prometheus_api`. |
+| `agent_card.json` | The skill and its instructions for the orchestrator. |
+| `Dockerfile` | The platform base image plus OpenMC and the `openmc` user. |
+| `docker-compose.yml` | The container: settings, nuclear data mount, healthcheck. |
+| `docker-compose.net_internal.yml` / `net_external.yml` | Which network the agent joins; `make` picks internal by default. |
+| `Makefile` | `make up`, `up-fg`, `down`, `logs`. |
+| `.env.example` | Settings to copy into `.env` (git-ignored; never commit it). |
+| `tests/` | Unit tests (`test_agent.py`, `test_runner.py`) and the integration tests. |
+| `prompts/`, `workflows/` | From the agent template; not used yet. |
 
-`prometheus_api`, `a2a`, `starlette`, and `uvicorn` are already installed in the
-base image — do **not** add them to `pyproject.toml`.
+## Platform notes
 
-## Run locally (fast iteration)
+This agent targets the current `prometheus_core` `devel` platform. If you start a
+new agent from an older template, these differ:
 
-```bash
-cp .env.example .env          # then fill in real values
-
-uv sync                       # creates .venv with your deps + dev tools (pytest, ruff)
-source .venv/bin/activate
-
-# Install prometheus_api pinned to the platform's base image hash
-# (PROMETHEUS_API_BASE_IMAGE_HASH in your .env) so local dev matches the
-# container. Re-run this when the platform bumps the hash.
-uv pip install "git+https://github.inl.gov/genesis/prometheus_platform.git@$(grep -E '^PROMETHEUS_API_BASE_IMAGE_HASH=' .env | cut -d= -f2)#subdirectory=sdk"
-
-AGENT_SECRET_REQUIRED=false python agent.py
-```
-
-If the target agent is running in Docker, start it in external network mode so
-`localhost:8000` reaches the container; see the
-[template README run instructions](https://github.inl.gov/genesis/prometheus_platform/blob/dev/agent-template/README.md#run-it).
-
-The agent starts on `http://localhost:8000`. Test it:
-
-```bash
-curl -s -X POST http://localhost:8000 \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $AGENT_SECRET" \
-  -d '{
-    "jsonrpc": "2.0",
-    "method": "message/send",
-    "id": "1",
-    "params": {
-      "message": {
-        "messageId": "msg-1",
-        "role": "user",
-        "parts": [{"kind": "text", "text": "{\"input_data\": \"hello\"}"}],
-        "metadata": {"skillId": "transport_plot_table"}
-      }
-    }
-  }' | python -m json.tool
-```
-
-(`skillId` lives in `message.metadata` — that is where the base class reads it.)
-
-Without Redis, per-conversation state and the artifact registry fall back to an
-in-memory dict — fine for local development.
-
-## Run the tests
-
-```bash
-uv run pytest                 # tests/ — extend as you implement _execute
-uv run ruff check .           # lint
-```
-
-## Run with Docker
-
-Optionally set `PROMETHEUS_API_BASE_IMAGE_HASH` in `.env` (find the current value in
-`platform/Makefile`), or let it default to `latest`. Without registry access, set
-`LOCAL_SDK=true` instead to build FROM the `prometheus_api:local` image the platform
-builds (`make base-image` in `platform/`). Then:
-
-```bash
-make up-fg       # build + start in the foreground (Ctrl-C to stop)
-make up          # build + start detached
-make logs        # tail logs (add SERVICE=<name> for one service)
-make down        # stop and remove
-```
-
-These wrap `docker compose` and, on Linux, layer in `docker-compose.linux.yml`
-only when external mode is selected.
-
-By default, `make` includes `docker-compose.net_internal.yml`, so the agent joins
-the platform's Docker network. Start the platform first, then run `make up` or
-`make up-fg` here. Without a running platform, Docker cannot attach to that network.
-
-To expose the agent port outside Docker instead, set both external mode variables:
-
-```bash
-EXTERNAL_AGENT_HOST=my-host.example.gov EXTERNAL_AGENT_PORT=8042 make up
-```
-
-`host.docker.internal` is Docker's hostname for "the host machine from inside a
-container." Docker Desktop provides it automatically. On Linux, external mode
-also includes `docker-compose.linux.yml`, which maps that name to Docker's host
-gateway so the agent container can call host-published platform services.
-
-If exactly one of `EXTERNAL_AGENT_HOST` or `EXTERNAL_AGENT_PORT` is set, `make`
-stops before running Compose.
-
-For in-tree platform deployment, copy this directory into
-`platform/agents/<name>/` and run `make generate && make up` from the
-`platform/` directory.
-
-## Customizing
-
-1. **`agent_card.json`** — set `name`, `description` (a one-sentence capability
-   statement the orchestrator reads), and the skill's `inputSchema`,
-   `output_format`, and `usage_notes`.
-2. **`agent.py`** — read your inputs from `params`, do the work, return a plain
-   `dict`. Use `self.send_status_update(...)` for progress messages.
-3. **`prompts/`** — move large static LLM prompts into text files and load them
-   with `load_prompt(...)` from `prometheus_api`.
-4. **`workflows/`** — add workflow YAML/JSON files when this agent should publish
-   workflow templates to the platform. Rename `example_workflow.yaml.example` to
-   `.yaml` only after reviewing it; `.yaml` files are auto-published.
-5. **Custom HTTP endpoints** — use `self.add_http_endpoint(...)` for small JSON
-   endpoints or `self.add_static_endpoint(...)` for authenticated static assets
-   such as viewer plugin files. Registered endpoints are advertised in the raw
-   agent card under `endpoints`.
-6. **`pyproject.toml`** — add any packages your code imports.
-
-See **TUTORIAL.md** in the template repository for a full walkthrough, including
-emitting artifacts, asking the user for missing inputs (`INPUT_REQUIRED`),
-multiple skills, agent-owned workflows, custom endpoints, prompt files, and
-DeepLynx file storage.
-
-## Key environment variables
-
-| Variable | Purpose |
-|----------|---------|
-| `AGENT_PORT` | Port the agent listens on (default `8000`). |
-| `EXTERNAL_AGENT_HOST` / `EXTERNAL_AGENT_PORT` | Optional Docker external mode. Leave both unset to join the platform Docker network; set both to expose the agent port and register `http://{host}:{port}`. |
-| `AGENT_SECRET` | Shared bearer token for A2A auth. Must match the platform's. |
-| `AGENT_SECRET_REQUIRED` | Set `false` to disable auth — local development only. |
-| `AGENT_WORKFLOWS` | Optional workflow directory override. Defaults to `workflows` next to `agent_card.json`. |
-| `REGISTRY_URL` | LiteLLM proxy URL where the agent registers on startup. |
-| `LITELLM_MASTER_KEY` | LiteLLM gateway auth. |
-| `REDIS_URL` / `REDIS_PASSWORD` | Conversation state and artifact registry. |
-| `PROMETHEUS_API_BASE_IMAGE_HASH` | Base image tag the Dockerfile builds from. |
-| `LOCAL_SDK` | `true` builds FROM the locally built `prometheus_api:local` instead of the registry. |
-| `JWKS_URL` | Multi-user identity (recommended): the platform operator's JWKS URL — point it at the **platform backend** (`https://<platform-host>/.well-known/jwks.json`), not at another agent. Fetches the verification key automatically, including any rotation done through the platform's admin UI. See below. |
-| `USER_IDENTITY_PUBLIC_KEY` | Multi-user identity (alternative to `JWKS_URL`): a static public key from the platform operator. **Never** the private key — this agent only verifies. Won't observe a key rotated through the admin UI; re-ask the operator for the new key if verification starts failing. |
-| `USER_IDENTITY_ISS` / `USER_IDENTITY_AUD` | Must match the platform operator's values exactly. |
-
-`.env.example` has the settings to fill in; `docker-compose.yml` lists every optional one.
-
-### Verifying platform users (multi-user)
-
-If the platform is running in multi-user mode, every request carries a verified
-`user_id`:
-
-```python
-async def _execute(self, params, context, event_queue):
-    user_id = params["user_id"]   # verified by the base class; never spoofable
-```
-
-Signing is RS256 only, so this agent never needs (or should have) a private
-key — only `JWKS_URL` or `USER_IDENTITY_PUBLIC_KEY`. Prefer `JWKS_URL` pointed
-at the platform backend: platforms with an admin UI can generate, activate,
-and retire signing keys through Postgres, and only `JWKS_URL` picks that up
-automatically (a static `USER_IDENTITY_PUBLIC_KEY` needs manual updating after
-every rotation). Generate/inspect keys with `prometheus-identity-keygen`
-(ships in `prometheus_api`, already installed in this image) or `openssl`.
-See
-[TUTORIAL.md](https://github.inl.gov/genesis/prometheus_platform/blob/dev/agent-template/TUTORIAL.md#verifying-which-platform-user-is-calling-you-multi-user-identity)
-and
-[Identity Key Management](https://github.inl.gov/genesis/prometheus_platform/blob/dev/sdk/docs/agent/IDENTITY_KEY_MANAGEMENT.md)
-for the full picture.
+- It registers with the platform backend: `REGISTRY_URL=http://backend:8000`, with
+  `AGENT_SECRET` as the token (not LiteLLM).
+- The LLM key is `LLM_API_KEY` (not `ASKSAGE_API_KEY`).
+- The card has `"streaming": true`; without it, the platform repeats
+  input-required forms.

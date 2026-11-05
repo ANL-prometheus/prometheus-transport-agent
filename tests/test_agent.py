@@ -1,5 +1,6 @@
 """Tests for the Prometheus Transport Agent. No OpenMC needed: runner.py is replaced by fakes."""
 
+import asyncio
 import sys
 import textwrap
 from pathlib import Path
@@ -9,7 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import agent as agent_module
-from agent import OpenMCRunWorker, PrometheusTransportAgent, scrubbed_env
+from agent import OpenMCRunWorker, PrometheusTransportAgent, RunQueue, RunRefused, scrubbed_env
 
 PINCELL = "import openmc.examples\nopenmc.examples.pwr_pin_cell().export_to_model_xml()\n"
 
@@ -56,6 +57,7 @@ def agent(monkeypatch, tmp_path):
     monkeypatch.setattr(agent, "send_deeplynx_artifact", fake_upload)
     monkeypatch.setattr(agent, "send_json_artifact", AsyncMock(return_value="summary-1"))
     monkeypatch.setattr(agent, "run_worker", run_inline)
+    monkeypatch.setattr(agent, "declare_long_running", AsyncMock())
     agent.uploads = uploads
     return agent
 
@@ -163,7 +165,10 @@ def test_scrubbed_env_holds_no_secrets(monkeypatch, tmp_path):
 
     env = scrubbed_env(tmp_path)
 
-    assert set(env) == {"PATH", "HOME", "MPLBACKEND", "OMP_NUM_THREADS", "OPENMC_CROSS_SECTIONS"}
+    assert set(env) == {
+        "PATH", "HOME", "MPLBACKEND", "OMP_NUM_THREADS", "OPENMC_CROSS_SECTIONS",
+        "OPENMC_MAX_PARTICLE_HISTORIES",
+    }
     assert "secret-value" not in env.values()
     assert env["HOME"] == str(tmp_path)
 
@@ -183,3 +188,159 @@ def test_worker_reports_progress_while_running(monkeypatch, tmp_path):
 
     assert run["outcome"] == "finished" and run["result"]["status"] == "success"
     assert messages and messages[0].startswith("Running OpenMC…")
+
+
+async def test_budget_refusal_is_returned_without_output(agent, monkeypatch, tmp_path, context, event_queue):
+    body = """
+    (work / "result.json").write_text(json.dumps({"status": "error", "stage": "budget",
+        "error": "The run asks for 50,000,000 particle histories; the limit is 10,000,000."}))
+    sys.exit(1)
+    """
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, body))
+
+    result = await agent._execute({"script": PINCELL}, context, event_queue)
+
+    assert result["status"] == "error"
+    assert result["error"].startswith("Run too large: The run asks for 50,000,000")
+
+
+async def test_long_run_is_handed_to_the_background(agent, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, SUCCESS))
+    monkeypatch.setenv("OPENMC_BACKGROUND_AFTER_S", "0.05")
+
+    async def slow_run(worker, context, event_queue):
+        await asyncio.sleep(0.3)
+        worker.emit_status_update = lambda *a, **k: None
+        return worker.run()
+
+    monkeypatch.setattr(agent, "run_worker", slow_run)
+
+    result = await agent._execute({"script": PINCELL}, context, event_queue)
+
+    assert result["status"] == "success"
+    agent.declare_long_running.assert_awaited_once()
+
+
+async def test_quick_run_stays_in_the_chat(agent, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, SUCCESS))
+
+    await agent._execute({"script": PINCELL}, context, event_queue)
+
+    agent.declare_long_running.assert_not_awaited()
+
+
+async def test_queued_run_waits_its_turn_in_the_background(agent, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, SUCCESS))
+    monkeypatch.setattr(agent_module, "QUEUE_POLL_S", 0.01)
+    agent.run_queue = RunQueue(max_running=1, max_waiting=4, max_per_user=2)
+    other_run = asyncio.Event()
+
+    async def hold_slot():
+        async with agent.run_queue.slot("someone-else", AsyncMock()):
+            await other_run.wait()
+
+    holder = asyncio.create_task(hold_slot())
+    await asyncio.sleep(0)
+    execute = asyncio.create_task(
+        agent._execute({"script": PINCELL}, context, event_queue)
+    )
+    await asyncio.sleep(0.05)
+    assert not execute.done()
+    other_run.set()
+
+    result = await execute
+    await holder
+
+    assert result["status"] == "success"
+    message = agent.declare_long_running.await_args.kwargs["message"]
+    assert "1 run(s) ahead" in message
+
+
+async def test_refused_when_the_user_has_too_many_runs(agent, monkeypatch, context, event_queue):
+    monkeypatch.setattr(agent, "current_user_id", lambda: "me")
+    agent.run_queue = RunQueue(max_running=1, max_waiting=4, max_per_user=1)
+    agent.run_queue.per_user["me"] = 1
+
+    result = await agent._execute({"script": PINCELL}, context, event_queue)
+
+    assert result["status"] == "error" and result["retryable"] is True
+    assert "limit 1" in result["error"]
+
+
+async def test_runs_are_counted_by_the_verified_user(agent, monkeypatch, context, event_queue):
+    """A user_id parameter (which the model could write) doesn't change whose run it is."""
+    monkeypatch.setattr(agent, "current_user_id", lambda: "me")
+    agent.run_queue = RunQueue(max_running=1, max_waiting=4, max_per_user=1)
+    agent.run_queue.per_user["me"] = 1
+
+    result = await agent._execute({"script": PINCELL, "user_id": "someone-else"}, context, event_queue)
+
+    assert result["status"] == "error" and "limit 1" in result["error"]
+
+
+# RunQueue on its own
+
+
+async def _hold(queue, user, release, log, name, waits=None):
+    async def on_wait(ahead):
+        if waits is not None:
+            waits.append((name, ahead))
+
+    async with queue.slot(user, on_wait):
+        log.append(name)
+        await release.wait()
+
+
+async def test_queue_runs_in_arrival_order(monkeypatch):
+    monkeypatch.setattr(agent_module, "QUEUE_POLL_S", 0.01)
+    queue = RunQueue(max_running=1, max_waiting=4, max_per_user=4)
+    gates = [asyncio.Event() for _ in range(3)]
+    log, waits = [], []
+    tasks = []
+    for i in range(3):
+        tasks.append(asyncio.create_task(_hold(queue, f"u{i}", gates[i], log, i, waits)))
+        await asyncio.sleep(0)
+    await asyncio.sleep(0.03)
+    assert log == [0] and (2, 2) in waits  # run 2 sees 2 ahead: one running, one queued
+
+    for gate in gates:
+        gate.set()
+        await asyncio.sleep(0.03)
+    await asyncio.gather(*tasks)
+
+    assert log == [0, 1, 2]
+    assert queue.running == 0 and not queue.waiting and not queue.per_user
+
+
+async def test_queue_refuses_when_full():
+    queue = RunQueue(max_running=1, max_waiting=1, max_per_user=4)
+    gate = asyncio.Event()
+    tasks = [asyncio.create_task(_hold(queue, f"u{i}", gate, [], i)) for i in range(2)]
+    await asyncio.sleep(0)
+
+    with pytest.raises(RunRefused, match="queue is full"):
+        async with queue.slot("u9", AsyncMock()):
+            pass
+
+    gate.set()
+    await asyncio.gather(*tasks)
+
+
+async def test_cancelled_waiter_leaves_the_queue(monkeypatch):
+    monkeypatch.setattr(agent_module, "QUEUE_POLL_S", 0.01)
+    queue = RunQueue(max_running=1, max_waiting=4, max_per_user=4)
+    gate = asyncio.Event()
+    log = []
+    first = asyncio.create_task(_hold(queue, "a", gate, log, "a"))
+    await asyncio.sleep(0)
+    waiter = asyncio.create_task(_hold(queue, "b", gate, log, "b"))
+    await asyncio.sleep(0.02)
+
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    gate.set()
+    await first
+
+    assert log == ["a"]
+    assert queue.running == 0 and not queue.waiting and not queue.per_user

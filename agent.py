@@ -21,8 +21,14 @@ writes the script.
 The script runs in a separate process (runner.py, in the OpenMC conda env) as an
 unprivileged user, with an environment that holds no platform secrets, in a
 fresh working directory, under a wall-clock limit.
+
+Every run shares this container's CPUs, so runs take turns: at most
+OPENMC_MAX_CONCURRENT_RUNS at once, first come first served, with a bounded
+queue and a per-user cap. Runs that wait in the queue or run long are handed
+to the background (declare_long_running) so the chat isn't held up.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -32,6 +38,9 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -50,11 +59,26 @@ RUNNER = Path(__file__).with_name("runner.py")
 RUN_USER = os.getenv("OPENMC_RUN_USER", "openmc")
 MAX_SCRIPT_BYTES = 200_000
 PROGRESS_INTERVAL_S = 5.0
+QUEUE_POLL_S = 1.0
 OUTPUT_TAIL_CHARS = 3000
 
 
+def _env_number(name: str, default: float) -> float:
+    return float(os.getenv(name) or default)
+
+
 def run_timeout_s() -> float:
-    return float(os.getenv("OPENMC_RUN_TIMEOUT_S") or 600)
+    return _env_number("OPENMC_RUN_TIMEOUT_S", 600)
+
+
+def background_after_s() -> float:
+    """How long a run may hold the chat before it is handed to the background."""
+    return _env_number("OPENMC_BACKGROUND_AFTER_S", 60)
+
+
+def max_particle_histories() -> int:
+    """Largest particles x batches runner.py will start; 0 means no limit."""
+    return int(_env_number("OPENMC_MAX_PARTICLE_HISTORIES", 10_000_000))
 
 
 def scrubbed_env(home: Path) -> dict[str, str]:
@@ -64,6 +88,7 @@ def scrubbed_env(home: Path) -> dict[str, str]:
         "HOME": str(home),
         "MPLBACKEND": "Agg",
         "OMP_NUM_THREADS": os.getenv("OMP_NUM_THREADS", "4"),
+        "OPENMC_MAX_PARTICLE_HISTORIES": str(max_particle_histories()),
     }
     if os.getenv("OPENMC_CROSS_SECTIONS"):
         env["OPENMC_CROSS_SECTIONS"] = os.environ["OPENMC_CROSS_SECTIONS"]
@@ -75,6 +100,98 @@ def tail(path: Path, chars: int = OUTPUT_TAIL_CHARS) -> str:
         return ""
     text = path.read_text(errors="replace")
     return text[-chars:]
+
+
+class RunRefused(Exception):
+    """The queue or the user's share of it is full; the message says which."""
+
+
+class RunQueue:
+    """First-come, first-served slots for OpenMC runs, shared by every request.
+
+    At most ``max_running`` runs hold a slot at once; up to ``max_waiting`` more
+    wait in line; one user may have at most ``max_per_user`` running or waiting.
+    All of it lives on the agent's event loop, so no locking is needed.
+    """
+
+    def __init__(self, max_running: int, max_waiting: int, max_per_user: int) -> None:
+        self.max_running = max(1, max_running)
+        self.max_waiting = max(0, max_waiting)
+        self.max_per_user = max(1, max_per_user)
+        self.running = 0
+        self.waiting: list[asyncio.Future] = []
+        self.per_user: Counter[str] = Counter()
+
+    @classmethod
+    def from_env(cls) -> "RunQueue":
+        return cls(
+            max_running=int(_env_number("OPENMC_MAX_CONCURRENT_RUNS", 1)),
+            max_waiting=int(_env_number("OPENMC_MAX_QUEUED_RUNS", 4)),
+            max_per_user=int(_env_number("OPENMC_MAX_RUNS_PER_USER", 2)),
+        )
+
+    def refusal(self, user: str) -> str | None:
+        if self.per_user[user] >= self.max_per_user:
+            return (
+                f"You already have {self.per_user[user]} OpenMC run(s) running or queued "
+                f"(limit {self.max_per_user}). Wait for one to finish, then try again."
+            )
+        must_wait = self.running >= self.max_running or self.waiting
+        if must_wait and len(self.waiting) >= self.max_waiting:
+            return (
+                f"The OpenMC queue is full ({len(self.waiting)} run(s) waiting). "
+                "Try again in a few minutes."
+            )
+        return None
+
+    @asynccontextmanager
+    async def slot(self, user: str, on_wait: Callable[[int], Awaitable[None]]):
+        """Hold a run slot for the body. ``on_wait(ahead)`` is awaited while
+        queued, each time the number of runs ahead changes."""
+        refusal = self.refusal(user)
+        if refusal:
+            raise RunRefused(refusal)
+        self.per_user[user] += 1
+        try:
+            await self._acquire(on_wait)
+            try:
+                yield
+            finally:
+                self._release()
+        finally:
+            self.per_user[user] -= 1
+            if not self.per_user[user]:
+                del self.per_user[user]
+
+    async def _acquire(self, on_wait: Callable[[int], Awaitable[None]]) -> None:
+        if self.running < self.max_running and not self.waiting:
+            self.running += 1
+            return
+        turn = asyncio.get_running_loop().create_future()
+        self.waiting.append(turn)
+        try:
+            reported = None
+            while not turn.done():
+                ahead = self.running + self.waiting.index(turn)
+                if ahead != reported:
+                    reported = ahead
+                    await on_wait(ahead)
+                await asyncio.wait([turn], timeout=QUEUE_POLL_S)
+        except BaseException:
+            if turn.done():
+                self._release()  # handed a slot we won't use: pass it on
+            else:
+                self.waiting.remove(turn)
+            raise
+
+    def _release(self) -> None:
+        # A freed slot goes straight to the next in line, so `running` stays put.
+        while self.waiting:
+            turn = self.waiting.pop(0)
+            if not turn.done():
+                turn.set_result(None)
+                return
+        self.running -= 1
 
 
 class OpenMCRunWorker(PrometheusWorker):
@@ -130,6 +247,10 @@ class OpenMCRunWorker(PrometheusWorker):
 class PrometheusTransportAgent(PrometheusAgent):
     """Prometheus Transport Agent: runs OpenMC models."""
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.run_queue = RunQueue.from_env()
+
     async def _execute(
         self,
         params: dict[str, Any],
@@ -145,6 +266,37 @@ class PrometheusTransportAgent(PrometheusAgent):
         if len(script.encode()) > MAX_SCRIPT_BYTES:
             return {"status": "error", "error": f"script is larger than {MAX_SCRIPT_BYTES} bytes"}
 
+        backgrounded = False
+
+        async def go_background(message: str) -> None:
+            nonlocal backgrounded
+            if backgrounded:
+                await self.send_status_update(
+                    context=context, event_queue=event_queue, message=message
+                )
+                return
+            backgrounded = True
+            await self.declare_long_running(context, event_queue, message=message)
+
+        async def on_wait(ahead: int) -> None:
+            await go_background(f"Waiting for a free OpenMC slot: {ahead} run(s) ahead.")
+
+        # The verified identity, not params["user_id"]: the SDK fills that in only
+        # when the request lacks it, so a model-supplied value would win.
+        user = self.current_user_id() or "local"
+        try:
+            async with self.run_queue.slot(user, on_wait):
+                return await self._run(script, context, event_queue, go_background)
+        except RunRefused as exc:
+            return {"status": "error", "error": str(exc), "retryable": True}
+
+    async def _run(
+        self,
+        script: str,
+        context: RequestContext,
+        event_queue: EventQueue,
+        go_background: Callable[[str], Awaitable[None]],
+    ) -> dict[str, Any]:
         root = Path(tempfile.mkdtemp(prefix="openmc-run-"))
         # mkdtemp makes it 0700; the run user must pass through it to reach work/
         # (but cannot list it: the logs next to work/ belong to the agent).
@@ -161,9 +313,18 @@ class PrometheusTransportAgent(PrometheusAgent):
             await self.send_status_update(
                 context=context, event_queue=event_queue, message="Running OpenMC…"
             )
-            run = await self.run_worker(
-                OpenMCRunWorker(workdir, root, run_timeout_s()), context, event_queue
-            )
+            worker = OpenMCRunWorker(workdir, root, run_timeout_s())
+            task = asyncio.create_task(self.run_worker(worker, context, event_queue))
+            try:
+                done, _ = await asyncio.wait({task}, timeout=background_after_s())
+                if not done:
+                    await go_background("OpenMC is still running; the result will follow.")
+                run = await task
+            except asyncio.CancelledError:
+                task.cancel()  # run_worker stops the OpenMC process
+                with suppress(asyncio.CancelledError):
+                    await task
+                raise
             return await self._report(run, workdir, script, context, event_queue)
         finally:
             shutil.rmtree(root, ignore_errors=True)
@@ -195,6 +356,8 @@ class PrometheusTransportAgent(PrometheusAgent):
                 "error": f"The runner exited with status {run['returncode']} and no result.",
                 **output,
             }
+        if result.get("stage") == "budget":
+            return {"status": "error", "error": f"Run too large: {result.get('error')}"}
         if result.get("status") != "success":
             return {
                 "status": "error",
