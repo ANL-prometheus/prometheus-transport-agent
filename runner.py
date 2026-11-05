@@ -4,6 +4,7 @@ Usage (inside the container, from the OpenMC conda env, never prometheus_api's):
 
     /opt/openmc/bin/python /app/runner.py <workdir>
     /opt/openmc/bin/python /app/runner.py <workdir> --plot   # plot only, no transport
+    /opt/openmc/bin/python /app/runner.py <workdir> --plot-results   # plot a tally
 
 The working directory holds ``model.py``, the user's (or orchestrator's) script.
 The script builds the model and exports the XML inputs. A call to
@@ -42,7 +43,9 @@ SCRIPT = "model.py"
 RESULT = "result.json"
 INPUT_FILES = ("model.xml", "settings.xml")
 PLOT = "geometry.png"
-PLOT_OPTIONS = "plot_options.json"  # plot-only mode: basis, origin, width, color_by
+PLOT_OPTIONS = "plot_options.json"  # plot modes: the options for the plot
+STATEPOINT = "statepoint.h5"  # results-plot mode: the statepoint to plot from
+RESULTS_PLOT = "tally.png"
 PLOT_PIXELS = (600, 600)
 # Tallies larger than this are summarized by size only; the statepoint has them all.
 MAX_TALLY_ROWS = 50
@@ -316,9 +319,173 @@ def plot_geometry(
             "color_by": color_by}
 
 
-def main(workdir: Path, plot_only: bool = False) -> int:
-    """Run the script and OpenMC, or with plot_only, build the model and plot it
-    (options from plot_options.json) without running transport."""
+class PlotError(Exception):
+    """A tally that can't be plotted; the message says why (no traceback needed)."""
+
+
+def _pick_tally(sp, tally):
+    tallies = list(sp.tallies.values())
+    names = ", ".join(f"{t.id} ({t.name})" if t.name else str(t.id) for t in tallies)
+    if tally in (None, ""):
+        if len(tallies) == 1:
+            return tallies[0]
+        raise PlotError(f"Say which tally to plot: {names or 'there are none'}.")
+    for t in tallies:
+        if t.name == str(tally) or str(t.id) == str(tally):
+            return t
+    raise PlotError(f"No tally {tally!r}. The tallies are: {names or 'none'}.")
+
+
+def _series(tally, score, nuclide):
+    """[(label, score, nuclide)] to plot: one score/nuclide, or all scores."""
+    scores = [score] if score else list(tally.scores)
+    nuclides = [nuclide] if nuclide else (["total"] if "total" in tally.nuclides else tally.nuclides[:1])
+    for name, wanted, have in (("score", scores, tally.scores), ("nuclide", nuclides, tally.nuclides)):
+        missing = [w for w in wanted if w not in have]
+        if missing:
+            raise PlotError(f"Tally {tally.id} has no {name} {missing[0]!r}; it has {list(have)}.")
+    return [
+        (s if len(nuclides) == 1 and nuclides[0] == "total" else f"{s} ({n})", s, n)
+        for n in nuclides for s in scores
+    ]
+
+
+def plot_tally(
+    workdir: Path,
+    tally=None,
+    score: str | None = None,
+    nuclide: str | None = None,
+    log_x: bool | None = None,
+    log_y: bool = False,
+    per_lethargy: bool = False,
+) -> dict:
+    """Plot one tally from the statepoint, choosing the plot from its filter: an
+    energy spectrum, a mesh map, or a bar chart over cells/materials/surfaces."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import openmc
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sp = openmc.StatePoint(workdir / STATEPOINT, autolink=False)
+        t = _pick_tally(sp, tally)
+        # Plot over the one filter with several bins; filters with a single bin (e.g. the
+        # detector cell a pulse-height tally requires) just fix that bin.
+        varying = [f for f in t.filters if f.num_bins > 1]
+        fixed = [f for f in t.filters if f.num_bins == 1]
+        if len(varying) != 1:
+            kinds = [f"{type(f).__name__} ({f.num_bins} bins)" for f in t.filters] or ["no filter"]
+            raise PlotError(
+                f"Tally {t.id} has filters {kinds}; a plot needs exactly one filter with "
+                "more than one bin."
+            )
+        filt = varying[0]
+        series = _series(t, score, nuclide)
+        values = {
+            label: (
+                t.get_values(scores=[s], nuclides=[n], value="mean").ravel(),
+                t.get_values(scores=[s], nuclides=[n], value="std_dev").ravel(),
+            )
+            for label, s, n in series
+        }
+
+    title = f"Tally {t.id}" + (f" ({t.name})" if t.name else "")
+    for f in fixed:
+        kind = type(f).__name__.removesuffix("Filter").lower()
+        title += f", {kind} {np.asarray(f.bins).ravel()[0]}" if kind in (
+            "cell", "material", "universe", "surface") else ""
+    fig, ax = plt.subplots(figsize=(8, 5.5))
+    if isinstance(filt, (openmc.EnergyFilter, openmc.EnergyoutFilter)):
+        plot_type = "spectrum"
+        edges = np.asarray(filt.values, dtype=float)
+        lethargy = np.log(edges[1:] / np.where(edges[:-1] > 0, edges[:-1], np.nan))
+        use_lethargy = per_lethargy and np.all(np.isfinite(lethargy))
+        top = edges.max()
+        unit, scale = ("MeV", 1e6) if top >= 1e6 else ("keV", 1e3) if top >= 1e3 else ("eV", 1.0)
+        mids = (edges[:-1] + edges[1:]) / 2 / scale
+        for label, (mean, std) in values.items():
+            if use_lethargy:
+                mean, std = mean / lethargy, std / lethargy
+            ax.stairs(mean, edges / scale, label=label)
+            ax.errorbar(mids, mean, yerr=std, fmt="none", ecolor="grey", elinewidth=0.6)
+        if log_x is None:  # a spectrum over decades reads best on a log axis
+            log_x = edges[0] > 0 and top / edges[0] > 1e3
+        ax.set_xlabel(f"Energy [{unit}]")
+        ax.set_ylabel("Tally value per unit lethargy" if use_lethargy else "Tally value per bin")
+    elif isinstance(filt, openmc.MeshFilter):
+        plot_type = "mesh map"
+        mesh = filt.mesh
+        if not isinstance(mesh, openmc.RegularMesh):
+            raise PlotError(f"Only regular meshes can be mapped; this is a {type(mesh).__name__}.")
+        dims = [int(d) for d in mesh.dimension]
+        label, (mean, _) = next(iter(values.items()))
+        grid = mean.reshape(dims, order="F")  # OpenMC orders mesh bins with x fastest
+        if grid.ndim == 3:
+            title += f", middle z layer ({dims[2] // 2 + 1} of {dims[2]})"
+            grid = grid[:, :, dims[2] // 2]
+        elif grid.ndim == 1:
+            grid = grid[:, None]
+        lower, upper = np.asarray(mesh.lower_left, float), np.asarray(mesh.upper_right, float)
+        if lower.size == 1:
+            lower, upper = np.append(lower, 0.0), np.append(upper, 1.0)
+        norm = matplotlib.colors.LogNorm() if log_y and np.any(grid > 0) else None
+        image = ax.imshow(
+            grid.T, origin="lower", extent=(lower[0], upper[0], lower[1], upper[1]),
+            norm=norm, interpolation="nearest",
+        )
+        fig.colorbar(image, ax=ax, label=label)
+        ax.set_xlabel("x [cm]")
+        ax.set_ylabel("y [cm]")
+        ax.set_aspect("equal")
+        log_x, log_y = False, False  # the colour scale carries log_y
+    elif isinstance(filt, (openmc.CellFilter, openmc.MaterialFilter, openmc.UniverseFilter,
+                           openmc.SurfaceFilter)):
+        plot_type = "bar chart"
+        kind = type(filt).__name__.removesuffix("Filter").lower()
+        bins = [f"{kind} {b}" for b in np.asarray(filt.bins).ravel()]
+        x = np.arange(len(bins))
+        n = len(values)
+        for i, (label, (mean, std)) in enumerate(values.items()):
+            ax.bar(x + (i - (n - 1) / 2) * 0.8 / n, mean, 0.8 / n, yerr=std, capsize=2, label=label)
+        ax.set_xticks(x, bins, rotation=45 if len(bins) > 6 else 0, ha="right" if len(bins) > 6 else "center")
+        ax.set_ylabel("Tally value")
+        log_x = False
+    else:
+        raise PlotError(f"Tally {t.id} has a {type(filt).__name__}; plots support energy, mesh, "
+                        "cell, material, universe and surface filters.")
+
+    if log_x:
+        ax.set_xscale("log")
+    if log_y:
+        ax.set_yscale("log")
+    if plot_type != "mesh map" and len(values) > 1:
+        ax.legend()
+    elif plot_type != "mesh map":
+        ax.set_ylabel(f"{ax.get_ylabel()}: {next(iter(values))}")
+    ax.set_title(title)
+    fig.savefig(workdir / RESULTS_PLOT, dpi=100, bbox_inches="tight")
+    plt.close(fig)
+    return {"results_plot": RESULTS_PLOT, "tally": int(t.id), "tally_name": t.name or "",
+            "plot_type": plot_type, "series": list(values)}
+
+
+def main(workdir: Path, plot_only: bool = False, plot_results: bool = False) -> int:
+    """Run the script and OpenMC. With plot_only, build the model and plot its
+    geometry instead; with plot_results, plot a tally from statepoint.h5 (no
+    script). Options come from plot_options.json."""
+    if plot_results:
+        options_path = workdir / PLOT_OPTIONS
+        options = json.loads(options_path.read_text()) if options_path.is_file() else {}
+        try:
+            return _write(workdir, {"status": "success", **plot_tally(workdir, **options)})
+        except PlotError as exc:
+            return _error(workdir, "plot", str(exc))
+        except Exception:
+            return _error(workdir, "plot", traceback.format_exc(limit=4))
+
     script = workdir / SCRIPT
     if not script.is_file():
         return _error(workdir, "script", f"{SCRIPT} not found in {workdir}")
@@ -380,4 +547,5 @@ if __name__ == "__main__":
     workdir = Path(sys.argv[1]).resolve()
     # Relative paths in the user's script resolve inside the workdir.
     os.chdir(workdir)
-    sys.exit(main(workdir, plot_only="--plot" in sys.argv[2:]))
+    flags = sys.argv[2:]
+    sys.exit(main(workdir, plot_only="--plot" in flags, plot_results="--plot-results" in flags))

@@ -32,6 +32,8 @@ the statepoint (download), the script that ran, a geometry plot, and a JSON summ
 - **A second skill, `transport_plot_geometry`**, plots an x-y, x-z or y-z slice of a
   model (optionally zoomed or moved) from a script or a previous run's script
   artifact. It builds the model without running transport.
+- **A third skill, `transport_plot_results`**, plots one tally from a previous run's
+  statepoint: an energy spectrum, a mesh map, or a bar chart over cells.
 - **The agent runs OpenMC itself.** If the script calls `model.run()` or
   `openmc.run()`, the model is exported and the script stops there; code after the
   call does not run.

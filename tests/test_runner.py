@@ -253,3 +253,32 @@ def test_plot_only_draws_an_xz_slice_without_running(tmp_path):
     assert result["width"] == pytest.approx([1.26, 1.26])
     assert (tmp_path / "geometry.png").read_bytes()[:4] == b"\x89PNG"
     assert not list(tmp_path.glob("statepoint.*.h5"))  # no transport was run
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_plot_results_draws_a_spectrum_from_a_statepoint(tmp_path):
+    import shutil
+
+    script = (
+        "import numpy as np, openmc, openmc.examples\n"
+        "model = openmc.examples.pwr_pin_cell()\n"
+        "model.settings.batches, model.settings.inactive, model.settings.particles = 10, 3, 500\n"
+        "spectrum = openmc.Tally(name='spectrum')\n"
+        "spectrum.filters = [openmc.EnergyFilter(np.logspace(-3, 7, 31))]\n"
+        "spectrum.scores = ['flux']\n"
+        "model.tallies = [spectrum]\n"
+        "model.export_to_model_xml()\n"
+    )
+    assert run(tmp_path, script)["status"] == "success"
+    plot_dir = tmp_path / "plot"
+    plot_dir.mkdir()
+    shutil.copy(next(tmp_path.glob("statepoint.*.h5")), plot_dir / "statepoint.h5")
+    (plot_dir / "plot_options.json").write_text(json.dumps({"per_lethargy": True}))
+
+    runner.main(plot_dir, plot_results=True)
+    result = json.loads((plot_dir / "result.json").read_text())
+
+    assert result["status"] == "success", result
+    assert result["plot_type"] == "spectrum" and result["tally_name"] == "spectrum"
+    assert (plot_dir / "tally.png").read_bytes()[:4] == b"\x89PNG"

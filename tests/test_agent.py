@@ -192,6 +192,43 @@ async def test_plot_skill_plots_a_previous_runs_script(agent, monkeypatch, tmp_p
     assert plot["mime_type"] == "image/png" and plot["data"] == b"PNG"
 
 
+PLOT_RESULTS = """
+assert sys.argv[2:] == ["--plot-results"]
+assert (work / "statepoint.h5").read_bytes() == b"HDF"
+options = json.loads((work / "plot_options.json").read_text())
+(work / "tally.png").write_bytes(b"PNG")
+(work / "result.json").write_text(json.dumps({
+    "status": "success", "results_plot": "tally.png", "tally": 1,
+    "tally_name": options["tally"], "plot_type": "spectrum", "series": ["flux"]}))
+"""
+
+
+async def test_results_skill_plots_a_tally_from_the_statepoint(
+    agent, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, PLOT_RESULTS))
+    statepoint = tmp_path / "statepoint.100.h5"
+    statepoint.write_bytes(b"HDF")
+
+    async def resolve(artifact_id, **kw):
+        assert artifact_id == "art-7"
+        return statepoint
+
+    monkeypatch.setattr(agent, "get_artifact_file_path", resolve)
+
+    result = await agent._execute(
+        {"skill_id": "transport_plot_results", "statepoint_artifact_id": "art-7",
+         "tally": "spectrum"},
+        context, event_queue,
+    )
+
+    assert result["status"] == "success", result
+    assert result["plot_type"] == "spectrum" and result["tally_name"] == "spectrum"
+    assert result["plot_artifact_id"] == "art-1"
+    (plot,) = agent.uploads
+    assert plot["mime_type"] == "image/png" and plot["data"] == b"PNG"
+
+
 async def test_plot_skill_rejects_bad_options(agent, context, event_queue):
     result = await agent._execute(
         {"skill_id": "transport_plot_geometry", "script": PINCELL, "basis": "zz"},

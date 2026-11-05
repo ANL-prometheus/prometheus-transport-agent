@@ -68,6 +68,50 @@
           }
         }
       }
+    },
+    {
+      "id": "transport_plot_results",
+      "name": "Plot OpenMC Tally Results",
+      "description": "Plot one tally from a previous OpenMC run as a PNG: an energy spectrum, a mesh map, or a bar chart over cells, materials, universes or surfaces. Reads the run's statepoint; nothing is rerun.",
+      "usage_notes": "Use when the user wants to see tally results, e.g. 'plot the spectrum' or 'show the flux map'. Pass the statepoint_artifact_id from the transport_run_openmc result and the tally's name or id (the run result lists the tallies). The plot follows the tally's filter: EnergyFilter gives a spectrum (per unit lethargy if per_lethargy is set; log energy axis by default when it spans decades), MeshFilter a map (middle z layer of a 3D mesh), and cell/material/universe/surface filters a bar chart. Tallies with more than one filter can't be plotted yet; say so rather than retrying. To plot a quantity that wasn't tallied, run the model again with that tally added.",
+      "requires_approval": false,
+      "expected_duration_seconds": 15,
+      "output_format": "JSON with keys: status, message, tally, tally_name, plot_type, series, plot_artifact_id",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "statepoint_artifact_id": {
+            "type": "string",
+            "x_artifact_ref": "single",
+            "description": "The statepoint artifact of a previous transport_run_openmc run."
+          },
+          "tally": {
+            "type": "string",
+            "description": "The tally's name or id. May be left out when the run has only one tally."
+          },
+          "score": {
+            "type": "string",
+            "description": "One score to plot, e.g. 'flux'. Default: all of the tally's scores (a mesh map shows the first)."
+          },
+          "nuclide": {
+            "type": "string",
+            "description": "One nuclide to plot. Default: 'total'."
+          },
+          "log_x": {
+            "type": "boolean",
+            "description": "Log energy axis for spectra."
+          },
+          "log_y": {
+            "type": "boolean",
+            "description": "Log value axis (log colour scale for mesh maps)."
+          },
+          "per_lethargy": {
+            "type": "boolean",
+            "description": "For spectra: divide each bin by its lethargy width."
+          }
+        },
+        "required": ["statepoint_artifact_id"]
+      }
     }
   ]
 }

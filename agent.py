@@ -60,6 +60,7 @@ RUN_USER = os.getenv("OPENMC_RUN_USER", "openmc")
 MAX_SCRIPT_BYTES = 200_000
 RUN_SKILL = "transport_run_openmc"
 PLOT_SKILL = "transport_plot_geometry"
+RESULTS_SKILL = "transport_plot_results"
 PLOT_TIMEOUT_S = 60.0
 PROGRESS_INTERVAL_S = 5.0
 QUEUE_POLL_S = 1.0
@@ -211,21 +212,24 @@ def script_problem(script: Any) -> str | None:
     return None
 
 
-def make_workdir(script: str, extra_files: dict[str, str] | None = None) -> tuple[Path, Path]:
-    """A fresh temp root holding work/model.py (plus extra_files), owned by the run
-    user. Returns (root, workdir); the caller deletes root."""
+def make_workdir(
+    files: dict[str, str], copies: dict[str, Path] | None = None
+) -> tuple[Path, Path]:
+    """A fresh temp root holding work/ with the given text files and copies of other
+    files, all owned by the run user. Returns (root, workdir); the caller deletes root."""
     root = Path(tempfile.mkdtemp(prefix="openmc-run-"))
     # mkdtemp makes it 0700; the run user must pass through it to reach work/
     # (but cannot list it: the logs next to work/ belong to the agent).
     root.chmod(0o711)
     workdir = root / "work"
     workdir.mkdir()
-    files = {"model.py": script, **(extra_files or {})}
     for name, text in files.items():
         (workdir / name).write_text(text)
+    for name, source in (copies or {}).items():
+        shutil.copyfile(source, workdir / name)
     if RUN_USER:
         user = pwd.getpwnam(RUN_USER)
-        for path in [workdir, *(workdir / name for name in files)]:
+        for path in [workdir, *(workdir / name for name in [*files, *(copies or {})])]:
             os.chown(path, user.pw_uid, user.pw_gid)
     return root, workdir
 
@@ -325,6 +329,8 @@ class PrometheusTransportAgent(PrometheusAgent):
         skill = params.get("skill_id") or RUN_SKILL
         if skill == PLOT_SKILL:
             return await self._plot(params, context, event_queue)
+        if skill == RESULTS_SKILL:
+            return await self._plot_results(params, context, event_queue)
         if skill != RUN_SKILL:
             return {"status": "error", "error": f"Unknown skill: {skill}"}
 
@@ -364,7 +370,7 @@ class PrometheusTransportAgent(PrometheusAgent):
         event_queue: EventQueue,
         go_background: Callable[[str], Awaitable[None]],
     ) -> dict[str, Any]:
-        root, workdir = make_workdir(script)
+        root, workdir = make_workdir({"model.py": script})
         try:
             await self.send_status_update(
                 context=context, event_queue=event_queue, message="Running OpenMC…"
@@ -407,27 +413,15 @@ class PrometheusTransportAgent(PrometheusAgent):
         if problem:
             return {"status": "error", "error": problem}
 
-        root, workdir = make_workdir(script, {"plot_options.json": json.dumps(options)})
+        root, workdir = make_workdir(
+            {"model.py": script, "plot_options.json": json.dumps(options)}
+        )
         try:
-            await self.send_status_update(
-                context=context, event_queue=event_queue, message="Plotting the geometry…"
+            result, error = await self._run_plotter(
+                workdir, root, "--plot", "Plotting the geometry…", context, event_queue
             )
-            worker = OpenMCRunWorker(workdir, root, PLOT_TIMEOUT_S, args=("--plot",))
-            run = await self.run_worker(worker, context, event_queue)
-            output = {"stdout_tail": run["stdout_tail"], "stderr_tail": run["stderr_tail"]}
-            result = run["result"]
-            if run["outcome"] != "finished" or not result:
-                return {
-                    "status": "error",
-                    "error": f"Plotting {run['outcome'].replace('_', ' ')} without a result.",
-                    **output,
-                }
-            if result.get("status") != "success":
-                return {
-                    "status": "error",
-                    "error": f"OpenMC {result.get('stage', 'plot')} failed: {result.get('error')}",
-                    **output,
-                }
+            if error:
+                return error
             ref = await self._upload(
                 context,
                 event_queue,
@@ -444,6 +438,76 @@ class PrometheusTransportAgent(PrometheusAgent):
                     f"{[round(v, 4) for v in result['width']]} cm wide."
                 ),
                 **slice_info,
+                "plot_artifact_id": ref.artifact_id,
+            }
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    async def _run_plotter(
+        self,
+        workdir: Path,
+        root: Path,
+        flag: str,
+        status: str,
+        context: RequestContext,
+        event_queue: EventQueue,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Run runner.py in a plot mode. Returns (result, None), or ({}, error reply)."""
+        await self.send_status_update(context=context, event_queue=event_queue, message=status)
+        worker = OpenMCRunWorker(workdir, root, PLOT_TIMEOUT_S, args=(flag,))
+        run = await self.run_worker(worker, context, event_queue)
+        output = {"stdout_tail": run["stdout_tail"], "stderr_tail": run["stderr_tail"]}
+        result = run["result"]
+        if run["outcome"] != "finished" or not result:
+            outcome = run["outcome"].replace("_", " ")
+            return {}, {"status": "error", "error": f"Plotting {outcome} without a result.", **output}
+        if result.get("status") != "success":
+            error = f"OpenMC {result.get('stage', 'plot')} failed: {result.get('error')}"
+            return {}, {"status": "error", "error": error, **output}
+        return result, None
+
+    async def _plot_results(
+        self, params: dict[str, Any], context: RequestContext, event_queue: EventQueue
+    ) -> dict[str, Any]:
+        """transport_plot_results: plot one tally from a previous run's statepoint."""
+        artifact_id = params.get("statepoint_artifact_id")
+        if not artifact_id:
+            return {"status": "error", "error": "statepoint_artifact_id is required"}
+        try:
+            statepoint = await self.get_artifact_file_path(
+                str(artifact_id), context=context, artifacts=params.get("artifacts")
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return {"status": "error", "error": f"Could not get the statepoint artifact: {exc}"}
+        options = {
+            key: params[key]
+            for key in ("tally", "score", "nuclide", "log_x", "log_y", "per_lethargy")
+            if params.get(key) not in (None, "")
+        }
+
+        root, workdir = make_workdir(
+            {"plot_options.json": json.dumps(options)}, {"statepoint.h5": statepoint}
+        )
+        try:
+            result, error = await self._run_plotter(
+                workdir, root, "--plot-results", "Plotting the tally…", context, event_queue
+            )
+            if error:
+                return error
+            name = f"tally {result['tally']}" + (
+                f" ({result['tally_name']})" if result["tally_name"] else ""
+            )
+            ref = await self._upload(
+                context,
+                event_queue,
+                path=workdir / result["results_plot"],
+                description=f"OpenMC {name}: {result['plot_type']}",
+                mime_type="image/png",
+            )
+            return {
+                "status": "success",
+                "message": f"Plotted {name} as a {result['plot_type']} of {', '.join(result['series'])}.",
+                **{k: result[k] for k in ("tally", "tally_name", "plot_type", "series")},
                 "plot_artifact_id": ref.artifact_id,
             }
         finally:
