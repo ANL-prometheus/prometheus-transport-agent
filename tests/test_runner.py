@@ -228,3 +228,28 @@ def test_fixed_source_photon_run_reports_tallies(tmp_path):
     assert all(row["mean"] > 0 for row in tally["rows"])
     assert (tmp_path / "geometry.png").is_file()
     assert "NaN" not in (tmp_path / "result.json").read_text()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_plot_only_draws_an_xz_slice_without_running(tmp_path):
+    (tmp_path / "model.py").write_text(
+        "import openmc.examples\n"
+        "model = openmc.examples.pwr_pin_cell()\n"
+        "model.run()\n"
+    )
+    (tmp_path / "plot_options.json").write_text(json.dumps({"basis": "xz", "color_by": "cell"}))
+    cwd = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        runner.main(tmp_path, plot_only=True)
+    finally:
+        os.chdir(cwd)
+    result = json.loads((tmp_path / "result.json").read_text())
+
+    assert result["status"] == "success", result
+    assert result["basis"] == "xz" and result["color_by"] == "cell"
+    # The pin cell is unbounded in z: the slice is square, as wide as the pitch.
+    assert result["width"] == pytest.approx([1.26, 1.26])
+    assert (tmp_path / "geometry.png").read_bytes()[:4] == b"\x89PNG"
+    assert not list(tmp_path.glob("statepoint.*.h5"))  # no transport was run

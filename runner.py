@@ -3,6 +3,7 @@
 Usage (inside the container, from the OpenMC conda env, never prometheus_api's):
 
     /opt/openmc/bin/python /app/runner.py <workdir>
+    /opt/openmc/bin/python /app/runner.py <workdir> --plot   # plot only, no transport
 
 The working directory holds ``model.py``, the user's (or orchestrator's) script.
 The script builds the model and exports the XML inputs. A call to
@@ -41,6 +42,7 @@ SCRIPT = "model.py"
 RESULT = "result.json"
 INPUT_FILES = ("model.xml", "settings.xml")
 PLOT = "geometry.png"
+PLOT_OPTIONS = "plot_options.json"  # plot-only mode: basis, origin, width, color_by
 PLOT_PIXELS = (600, 600)
 # Tallies larger than this are summarized by size only; the statepoint has them all.
 MAX_TALLY_ROWS = 50
@@ -212,28 +214,50 @@ def _load_model(workdir: Path):
 VOID_MATERIAL = -1
 OUTSIDE_GEOMETRY = -2
 VOID_COLOR = (0.92, 0.92, 0.92)  # very pale grey, so void differs from "outside" (white)
+# The plot's horizontal, vertical and normal axes (x=0, y=1, z=2) for each basis.
+BASIS_AXES = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (1, 2, 0)}
+DEFAULT_PLOT_WIDTH = 10.0  # cm, for a geometry unbounded in both plot directions
 
 
-def _shade_void(model, ax) -> None:
+def slice_defaults(model, basis: str, origin=None, width=None):
+    """The slice's centre and width: the geometry's bounding box where it is finite.
+    An unbounded direction (e.g. z in a 2D pin cell) is centred on 0 and given the
+    other direction's width, or DEFAULT_PLOT_WIDTH if both are unbounded."""
+    import numpy as np
+
+    box = model.bounding_box
+    lower, upper = np.asarray(box.lower_left, float), np.asarray(box.upper_right, float)
+    finite = np.isfinite(lower) & np.isfinite(upper)
+    if origin is None:
+        origin = [float((lower[i] + upper[i]) / 2) if finite[i] else 0.0 for i in range(3)]
+    if width is None:
+        h, v, _ = BASIS_AXES[basis]
+        spans = [float(upper[i] - lower[i]) if finite[i] else None for i in (h, v)]
+        known = [w for w in spans if w]
+        fallback = max(known) if known else DEFAULT_PLOT_WIDTH
+        width = [w or fallback for w in spans]
+    return tuple(float(o) for o in origin), tuple(float(w) for w in width)
+
+
+def _pixels(width) -> tuple[int, int]:
+    """PLOT_PIXELS on the longer side, keeping the slice's aspect ratio."""
+    longest = max(PLOT_PIXELS)
+    ratio = width[1] / width[0]
+    if ratio <= 1:
+        return longest, max(1, round(longest * ratio))
+    return max(1, round(longest / ratio)), longest
+
+
+def _shade_void(model, ax, *, basis: str, origin, width, pixels) -> None:
     """Paint void cells pale grey on Model.plot's image and add "Void" to its legend.
     Points outside the geometry stay white."""
     import numpy as np
     from matplotlib.patches import Patch
 
     image = ax.images[0]
-    x_min, x_max, y_min, y_max = image.get_extent()
     rgb = np.array(image.get_array())
-    # The same slice Model.plot drew: same centre, width and pixels. Its z follows
-    # Model.plot's rule: 0 if the geometry is unbounded in x or y, else the centre.
-    box = model.bounding_box
-    xy_bounded = np.all(np.isfinite([box.lower_left[:2], box.upper_right[:2]]))
-    z = float(np.nan_to_num(box.center[2])) if xy_bounded else 0.0
     id_map, _ = model.slice_data(
-        origin=((x_min + x_max) / 2, (y_min + y_max) / 2, z),
-        width=(x_max - x_min, y_max - y_min),
-        pixels=(rgb.shape[1], rgb.shape[0]),
-        basis="xy",
-        include_properties=False,
+        origin=origin, width=width, pixels=pixels, basis=basis, include_properties=False
     )
     void = (id_map[..., 2] == VOID_MATERIAL) & (id_map[..., 0] != OUTSIDE_GEOMETRY)
     if not void.any():
@@ -247,9 +271,17 @@ def _shade_void(model, ax) -> None:
     ax.legend(handles=handles, bbox_to_anchor=(1.05, 1), loc=2, borderaxespad=0.0)
 
 
-def plot_geometry(workdir: Path) -> str:
-    """Draw an x-y slice through the geometry's centre, coloured by material, with a
-    legend. Returns the file name."""
+def plot_geometry(
+    workdir: Path,
+    basis: str = "xy",
+    origin=None,
+    width=None,
+    color_by: str = "material",
+) -> dict:
+    """Draw a slice of the geometry, coloured by material or cell, with a legend.
+    By default it is the x-y slice through the centre of the geometry. Void cells are
+    very pale grey; anything outside the geometry is white. Returns the file name
+    and the slice actually drawn."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -259,21 +291,34 @@ def plot_geometry(workdir: Path) -> str:
         # Reloading the model re-uses the IDs the script already created.
         warnings.simplefilter("ignore")
         model = _load_model(workdir)
-        materials = model.materials or model.geometry.get_all_materials().values()
+        origin, width = slice_defaults(model, basis, origin, width)
+        pixels = _pixels(width)
+        if color_by == "cell":
+            keys = list(model.geometry.get_all_cells().values())
+        else:
+            keys = list(model.materials or model.geometry.get_all_materials().values())
         # OpenMC takes RGB as 0-255 integers; matplotlib's palettes are 0-1 floats.
         palette = [tuple(round(255 * c) for c in rgb) for rgb in plt.get_cmap("tab20").colors]
-        colors = {m: palette[i % len(palette)] for i, m in enumerate(materials)}
+        colors = {k: palette[i % len(palette)] for i, k in enumerate(keys)}
         ax = model.plot(
-            basis="xy", pixels=PLOT_PIXELS, color_by="material", colors=colors, legend=True
+            basis=basis, origin=origin, width=width, pixels=pixels,
+            color_by=color_by, colors=colors, legend=True,
         )
-        _shade_void(model, ax)
-    ax.set_title("Geometry, x-y slice (coloured by material)")
+        _shade_void(model, ax, basis=basis, origin=origin, width=width, pixels=pixels)
+    normal = "xyz"[BASIS_AXES[basis][2]]
+    ax.set_title(
+        f"Geometry, {basis[0]}-{basis[1]} slice at {normal} = "
+        f"{origin[BASIS_AXES[basis][2]]:g} cm (coloured by {color_by})"
+    )
     ax.figure.savefig(workdir / PLOT, dpi=100, bbox_inches="tight")
     plt.close(ax.figure)
-    return PLOT
+    return {"geometry_plot": PLOT, "basis": basis, "origin": list(origin), "width": list(width),
+            "color_by": color_by}
 
 
-def main(workdir: Path) -> int:
+def main(workdir: Path, plot_only: bool = False) -> int:
+    """Run the script and OpenMC, or with plot_only, build the model and plot it
+    (options from plot_options.json) without running transport."""
     script = workdir / SCRIPT
     if not script.is_file():
         return _error(workdir, "script", f"{SCRIPT} not found in {workdir}")
@@ -298,6 +343,14 @@ def main(workdir: Path) -> int:
             "The script produced no OpenMC XML inputs. "
             "End it with model.export_to_model_xml().",
         )
+    if plot_only:
+        options_path = workdir / PLOT_OPTIONS
+        options = json.loads(options_path.read_text()) if options_path.is_file() else {}
+        try:
+            return _write(workdir, {"status": "success", **plot_geometry(workdir, **options)})
+        except Exception:
+            return _error(workdir, "plot", traceback.format_exc(limit=4))
+
     too_large = check_budget(workdir)
     if too_large:
         return _error(workdir, "budget", too_large)
@@ -317,7 +370,7 @@ def main(workdir: Path) -> int:
     except Exception:
         return _error(workdir, "statepoint", traceback.format_exc(limit=4))
     try:
-        result["geometry_plot"] = plot_geometry(workdir)
+        result["geometry_plot"] = plot_geometry(workdir)["geometry_plot"]
     except Exception as exc:
         result["plot_error"] = f"{type(exc).__name__}: {exc}"
     return _write(workdir, result)
@@ -327,4 +380,4 @@ if __name__ == "__main__":
     workdir = Path(sys.argv[1]).resolve()
     # Relative paths in the user's script resolve inside the workdir.
     os.chdir(workdir)
-    sys.exit(main(workdir))
+    sys.exit(main(workdir, plot_only="--plot" in sys.argv[2:]))

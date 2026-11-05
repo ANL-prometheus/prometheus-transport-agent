@@ -25,6 +25,49 @@
         },
         "required": ["script"]
       }
+    },
+    {
+      "id": "transport_plot_geometry",
+      "name": "Plot OpenMC Geometry",
+      "description": "Plot a 2D slice (x-y, x-z or y-z) of an OpenMC model's geometry, coloured by material or cell, as a PNG. Builds the model without running transport, so it takes seconds.",
+      "usage_notes": "Use when the user wants to see a model's geometry, e.g. a side (x-z) view, a zoomed-in region, or a slice at another height. To plot a model that was already run, pass that run's script_artifact_id; otherwise pass a complete OpenMC script as for transport_run_openmc. Leave origin and width out for the whole geometry through its centre; set them (in cm) to zoom or move the slice. Void cells are pale grey and anything outside the geometry is white. The result gives the slice actually drawn.",
+      "requires_approval": false,
+      "expected_duration_seconds": 15,
+      "output_format": "JSON with keys: status, message, basis, origin, width, color_by, plot_artifact_id",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "script_artifact_id": {
+            "type": "string",
+            "x_artifact_ref": "single",
+            "description": "The script artifact (model.py) of a previous transport_run_openmc run, to plot that model."
+          },
+          "script": {
+            "type": "string",
+            "description": "A complete OpenMC Python script that builds the model, if there is no script artifact to plot."
+          },
+          "basis": {
+            "type": "string",
+            "enum": ["xy", "xz", "yz"],
+            "description": "The slice plane. Default xy."
+          },
+          "origin": {
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "The slice centre [x, y, z] in cm. Default: the centre of the geometry."
+          },
+          "width": {
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "The slice width [horizontal, vertical] in cm. Default: the whole geometry."
+          },
+          "color_by": {
+            "type": "string",
+            "enum": ["material", "cell"],
+            "description": "Colour by material (default) or by cell."
+          }
+        }
+      }
     }
   ]
 }

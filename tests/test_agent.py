@@ -155,6 +155,51 @@ async def test_fixed_source_run_reports_its_tallies(agent, monkeypatch, tmp_path
     assert "keff" not in result
 
 
+PLOT_ONLY = """
+assert sys.argv[2:] == ["--plot"]
+options = json.loads((work / "plot_options.json").read_text())
+(work / "geometry.png").write_bytes(b"PNG")
+(work / "result.json").write_text(json.dumps({
+    "status": "success", "geometry_plot": "geometry.png", "basis": options["basis"],
+    "origin": options.get("origin", [0, 0, 0]), "width": [1.26, 1.26],
+    "color_by": options["color_by"]}))
+"""
+
+
+async def test_plot_skill_plots_a_previous_runs_script(agent, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, PLOT_ONLY))
+    saved = tmp_path / "saved_model.py"
+    saved.write_text(PINCELL)
+    requested = []
+
+    async def resolve(artifact_id, **kw):
+        requested.append(artifact_id)
+        return saved
+
+    monkeypatch.setattr(agent, "get_artifact_file_path", resolve)
+
+    result = await agent._execute(
+        {"skill_id": "transport_plot_geometry", "script_artifact_id": "art-9", "basis": "xz",
+         "origin": [0, 0, 5]},
+        context, event_queue,
+    )
+
+    assert result["status"] == "success", result
+    assert requested == ["art-9"]
+    assert result["basis"] == "xz" and result["origin"] == [0.0, 0.0, 5.0]
+    assert result["plot_artifact_id"] == "art-1"
+    (plot,) = agent.uploads
+    assert plot["mime_type"] == "image/png" and plot["data"] == b"PNG"
+
+
+async def test_plot_skill_rejects_bad_options(agent, context, event_queue):
+    result = await agent._execute(
+        {"skill_id": "transport_plot_geometry", "script": PINCELL, "basis": "zz"},
+        context, event_queue,
+    )
+    assert result["status"] == "error" and "basis" in result["error"]
+
+
 async def test_script_error_is_returned_for_a_retry(agent, monkeypatch, tmp_path, context, event_queue):
     body = """
     (work / "result.json").write_text(json.dumps(

@@ -29,6 +29,9 @@ the statepoint (download), the script that ran, a geometry plot, and a JSON summ
   OpenMC Python script that builds the model and ends with
   `model.export_to_model_xml()`. The card's `usage_notes` tell the orchestrator how
   to write it.
+- **A second skill, `transport_plot_geometry`**, plots an x-y, x-z or y-z slice of a
+  model (optionally zoomed or moved) from a script or a previous run's script
+  artifact. It builds the model without running transport.
 - **The agent runs OpenMC itself.** If the script calls `model.run()` or
   `openmc.run()`, the model is exported and the script stops there; code after the
   call does not run.
