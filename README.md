@@ -86,11 +86,9 @@ Every run happens inside this one container, so runs take turns:
   `devel` branch), running locally with `LOCAL_SDK=true` so its `prometheus_api:local`
   base image exists.
 - **DeepLynx**, which stores the artifacts.
-- **An OpenMC nuclear data library** in HDF5 format: a folder with
-  `cross_sections.xml` at its top. Official libraries (ENDF/B-VII.1, ENDF/B-VIII.0,
-  JEFF-3.3, …) are listed at <https://openmc.org/data/>. The folder must be
-  readable by others (`chmod -R o+rX <folder>`), because models run as an
-  unprivileged user.
+- **An OpenMC nuclear data library** in HDF5 format. `make up` downloads
+  ENDF/B-VII.1 the first time (see below), so you only need one if you want to use
+  your own.
 
 OpenMC itself does not need to be installed: the image includes it (see below).
 
@@ -107,7 +105,7 @@ Fill in `.env`:
 | `AGENT_SECRET`, `REDIS_PASSWORD` | Same as in `prometheus_core/platform/.env`. |
 | `LLM_CONFIG_PROFILE`, `LLM_API_KEY` | Same as the platform (AskSage: `anl_asksage`). |
 | `DEEPLYNX_*` | Your DeepLynx key and secret, and its organization, project and data source IDs. Set `DEEPLYNX_DATA_SOURCE_ID`: left empty, the agent crashes. For local DeepLynx, `DEEPLYNX_BASE_URL=http://prometheus.host.internal:5000/api/v1/`. |
-| `NUCLEAR_DATA_DIR` | The nuclear data folder on this machine. Required. |
+| `NUCLEAR_DATA_DIR` | Leave empty to use the downloaded library, or set a nuclear data folder on this machine (`cross_sections.xml` at its top, `chmod -R o+rX`). |
 | `NUCLEAR_DATA_LIBRARY` | The library's name, reported with every result (e.g. `ENDF/B-VII.1`). |
 
 The optional limits above (concurrency, queue, size, timeout, threads) are listed
@@ -150,7 +148,8 @@ The unit tests replace `runner.py` with small fakes. The `integration` tests run
 real OpenMC, so they run inside the agent image. After `make up` (or a build):
 
 ```bash
-docker run --rm -v "$PWD":/src -w /src -v "$NUCLEAR_DATA_DIR":/nuclear_data:ro \
+docker run --rm -v "$PWD":/src -w /src \
+    -v "${NUCLEAR_DATA_DIR:-openmc_endfb-vii.1}":/nuclear_data:ro \
     -e OPENMC_CROSS_SECTIONS=/nuclear_data/cross_sections.xml \
     -e PATH=/opt/openmc/bin:/usr/bin:/bin -e PYTHONPATH=/src \
     --entrypoint sh prometheus_transport_agent-prometheus-transport-agent -c \
@@ -169,12 +168,22 @@ GitLab CI runs the unit tests and lint on every push (`unit-tests` in
   the base image's Python; only `runner.py` uses `/opt/openmc/bin/python`, which
   keeps conda's libraries away from `prometheus_api`. Don't put `/opt/openmc/bin` on
   the global `PATH`.
-- **Nuclear data:** `docker-compose.yml` mounts `NUCLEAR_DATA_DIR` read-only at
-  `/nuclear_data` and sets `OPENMC_CROSS_SECTIONS=/nuclear_data/cross_sections.xml`.
-  The image itself contains no data.
+- **Nuclear data:** the agent mounts a library read-only at `/nuclear_data` and
+  sets `OPENMC_CROSS_SECTIONS=/nuclear_data/cross_sections.xml`. The image itself
+  contains no data. By default the library is the Docker volume
+  `openmc_endfb-vii.1`, shared by every checkout on the machine. Before the
+  agent starts, the one-shot `nuclear-data` service (`fetch_nuclear_data.py`, also
+  `make nuclear-data`) fills it if `cross_sections.xml` is missing: it downloads
+  `NUCLEAR_DATA_URL` (ENDF/B-VII.1 by default, about 1.7 GB), checks
+  `NUCLEAR_DATA_SHA256`, and unpacks it (5.9 GB). If `NUCLEAR_DATA_DIR` is set, that
+  host folder is used instead. To switch libraries, set `NUCLEAR_DATA_URL`,
+  `NUCLEAR_DATA_SHA256` and `NUCLEAR_DATA_LIBRARY`, and give it its own volume with
+  `NUCLEAR_DATA_VOLUME` (e.g. `openmc_endfb-viii.0`) or an empty `NUCLEAR_DATA_DIR`
+  folder; the fetch refuses to mix libraries.
 
 Both are under discussion: building OpenMC from source (any version or branch,
-DAGMC, MPI), a shared prebuilt image, and how a shared deployment provides the data.
+DAGMC, MPI), a shared prebuilt image, and how a shared deployment provides the data
+(e.g. a read-only shared volume at the same `/nuclear_data` path).
 
 ## Files
 
@@ -184,11 +193,12 @@ DAGMC, MPI), a shared prebuilt image, and how a shared deployment provides the d
 | `runner.py` | Runs inside OpenMC's Python: runs the script, checks the run's size, runs OpenMC, summarizes the statepoint and tallies, plots the geometry, writes `result.json`. Never imports `prometheus_api`. |
 | `agent_card.json` | The skill and its instructions for the orchestrator. |
 | `Dockerfile` | The platform base image plus OpenMC and the `openmc` user. |
-| `docker-compose.yml` | The container: settings, nuclear data mount, healthcheck. |
+| `docker-compose.yml` | The container: settings, nuclear data mount, healthcheck; the one-shot `nuclear-data` service. |
+| `fetch_nuclear_data.py` | Downloads and unpacks the nuclear data library into its volume, if missing. |
 | `docker-compose.net_internal.yml` / `net_external.yml` | Which network the agent joins; `make` picks internal by default. |
-| `Makefile` | `make up`, `up-fg`, `down`, `logs`. |
+| `Makefile` | `make up`, `up-fg`, `down`, `logs`, `nuclear-data`. |
 | `.env.example` | Settings to copy into `.env` (git-ignored; never commit it). |
-| `tests/` | Unit tests (`test_agent.py`, `test_runner.py`) and the integration tests. |
+| `tests/` | Unit tests (`test_agent.py`, `test_runner.py`, `test_fetch_nuclear_data.py`) and the integration tests. |
 | `prompts/`, `workflows/` | From the agent template; not used yet. |
 
 ## Platform notes

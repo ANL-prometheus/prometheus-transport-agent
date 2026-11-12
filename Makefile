@@ -41,7 +41,7 @@ endif
 
 COMPOSE_FILES := $(strip -f $(COMPOSE_BASE) $(COMPOSE_NET))
 
-.PHONY: help validate-network check-base-image up up-fg down logs
+.PHONY: help validate-network check-base-image nuclear-data up up-fg down logs
 
 help: ##@ (Default) Print listing of key targets with their descriptions
 	@printf "\nUsage: make <command>\n"
@@ -81,12 +81,16 @@ ifeq ($(LOCAL_SDK),true)
 	fi
 endif
 
+nuclear-data: ##@ Download the nuclear data library into its volume, if missing (run by up)
+nuclear-data: validate-network
+	$(COMPOSE) $(COMPOSE_FILES) run --rm nuclear-data
+
 up: ##@ Build and start the agent (detached)
-up: validate-network check-base-image
+up: validate-network check-base-image nuclear-data
 	$(COMPOSE) $(COMPOSE_FILES) up --build -d
 
 up-fg: ##@ Build and start the agent (foreground)
-up-fg: validate-network check-base-image
+up-fg: validate-network check-base-image nuclear-data
 	$(COMPOSE) $(COMPOSE_FILES) up --build
 
 down: ##@ Stop and remove the agent

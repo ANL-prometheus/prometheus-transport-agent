@@ -82,7 +82,7 @@ services:
       # Add your own agent-specific variables here (and in .env):
       PYTHONDONTWRITEBYTECODE: 1
 
-      # OpenMC. The library is mounted read-only from the host (volumes below).
+      # OpenMC. The library is mounted read-only at /nuclear_data (volumes below).
       OPENMC_CROSS_SECTIONS: /nuclear_data/cross_sections.xml
       NUCLEAR_DATA_LIBRARY: ${NUCLEAR_DATA_LIBRARY:-ENDF/B-VII.1}
       OMP_NUM_THREADS: ${OMP_NUM_THREADS:-4}
@@ -94,9 +94,13 @@ services:
       OPENMC_MAX_PARTICLE_HISTORIES: ${OPENMC_MAX_PARTICLE_HISTORIES:-10000000}
       OPENMC_BACKGROUND_AFTER_S: ${OPENMC_BACKGROUND_AFTER_S:-60}
     volumes:
-      # NUCLEAR_DATA_DIR in .env: a host folder holding an OpenMC HDF5 library with
-      # cross_sections.xml at its top. Change it (and NUCLEAR_DATA_LIBRARY) to switch libraries.
-      - ${NUCLEAR_DATA_DIR:?Set NUCLEAR_DATA_DIR in .env to an OpenMC nuclear data library folder}:/nuclear_data:ro
+      # The nuclear-data volume, filled once by the nuclear-data service below, or
+      # NUCLEAR_DATA_DIR in .env: a host folder holding an OpenMC HDF5 library
+      # with cross_sections.xml at its top.
+      - ${NUCLEAR_DATA_DIR:-nuclear-data}:/nuclear_data:ro
+    depends_on:
+      nuclear-data:
+        condition: service_completed_successfully
     # /healthz is served by the PrometheusAgent base class once uvicorn is up.
     # It is the deprecated alias of /healthz, used until the pinned base image
     # includes /healthz.
@@ -110,3 +114,27 @@ services:
       retries: 5
       start_period: 20s
     restart: unless-stopped
+
+  # One-shot: puts the nuclear data library in place before the agent starts,
+  # downloading it only if cross_sections.xml is missing (fetch_nuclear_data.py).
+  # The default is ENDF/B-VII.1 from openmc.org/data; to use another library, set
+  # NUCLEAR_DATA_URL, NUCLEAR_DATA_SHA256, NUCLEAR_DATA_LIBRARY and
+  # NUCLEAR_DATA_VOLUME in .env.
+  nuclear-data:
+    image: python:3.12-slim
+    command: ["python", "/fetch_nuclear_data.py"]
+    environment:
+      NUCLEAR_DATA_URL: ${NUCLEAR_DATA_URL:-https://anl.box.com/shared/static/9igk353zpy8fn9ttvtrqgzvw1vtejoz6.xz}
+      NUCLEAR_DATA_SHA256: ${NUCLEAR_DATA_SHA256:-5bc4b62a602d569e3a801c3499f03378192e83623c3eb39500804178706781f9}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+    volumes:
+      - ./fetch_nuclear_data.py:/fetch_nuclear_data.py:ro
+      - ${NUCLEAR_DATA_DIR:-nuclear-data}:/nuclear_data
+
+volumes:
+  nuclear-data:
+    # One volume per library, named after it, so every checkout on this machine
+    # shares one copy (about 6 GB) and libraries can sit side by side.
+    name: ${NUCLEAR_DATA_VOLUME:-openmc_endfb-vii.1}
