@@ -12,13 +12,12 @@ FROM mambaorg/micromamba:2.10.0-ubuntu24.04 AS micromamba
 
 FROM ${PROMETHEUS_API_BASE_IMAGE_REPO}:${PROMETHEUS_API_BASE_IMAGE_HASH}
 
-# Accept corporate proxy settings as build arguments (optional).
+# Corporate proxy settings for the build only (optional). Docker passes these
+# predefined build args to RUN steps; they are deliberately not baked into the
+# image, so at runtime the agent reaches backend, Redis and DeepLynx directly.
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
-ENV HTTP_PROXY=${HTTP_PROXY} \
-    HTTPS_PROXY=${HTTPS_PROXY} \
-    NO_PROXY=${NO_PROXY}
 
 WORKDIR /app
 
