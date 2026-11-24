@@ -3,9 +3,10 @@
 The CELS Prometheus transport agent: it brings the [OpenMC](https://docs.openmc.org)
 Monte Carlo particle transport code to the Genesis Prometheus platform.
 
-**Status:** minimal agent (task 14.2.1). It runs an OpenMC model given as a Python
-script and returns k-eff with its uncertainty. It has no model-building skills yet:
-the platform's orchestrator (an LLM) writes the script from the user's request.
+**Status:** minimal agent (task 14.2.1), plus a first model-building skill. It runs
+an OpenMC model given as a Python script and returns k-eff with its uncertainty.
+It can also build the model from a description of the design
+(`transport_build_model`, below).
 
 ## How it works
 
@@ -29,6 +30,9 @@ the statepoint (download), the script that ran, a geometry plot, and a JSON summ
   OpenMC Python script that builds the model and ends with
   `model.export_to_model_xml()`. The card's `usage_notes` tell the orchestrator how
   to write it.
+- **`transport_build_model`** turns a description of the design into a validated
+  model (see "Building models" below). The orchestrator then runs it with
+  `transport_run_openmc` and the model's `script_artifact_id`.
 - **A second skill, `transport_plot_geometry`**, plots an x-y, x-z or y-z slice of a
   model (optionally zoomed or moved) from a script or a previous run's script
   artifact. It builds the model without running transport.
@@ -47,6 +51,26 @@ the statepoint (download), the script that ran, a geometry plot, and a JSON summ
   the tallies and the leakage fraction, with no k-eff.
 - **Errors go back to the orchestrator** with the traceback and the end of OpenMC's
   output, so it can fix the script and try again.
+
+### Building models
+
+`transport_build_model` takes the user's `design_intent` (and optional fixed
+`parameters`) and uses the agent's own LLM (`LLM_CONFIG_PROFILE`) in four steps:
+
+1. **Specify:** a JSON spec of the model in which every parameter is marked as
+   taken from the request or assumed, with a reason (`prompts/build_spec.md`).
+2. **Write:** the OpenMC script from the spec alone, following
+   `prompts/openmc_model_guide.md` and the reviewed scripts in `examples/`.
+3. **Validate** (`runner.py --validate`, no LLM): the nuclear data has every
+   nuclide, every material has a density, the run settings are sane, no overlaps
+   in the x-y and x-z plots, and a short geometry-debug run finds no overlaps or
+   lost particles. The model's materials must also match the spec.
+4. **Repair:** failed checks go back to step 2, up to 3 scripts in all. A model
+   that still fails is returned as an error saying it is not valid, never as a
+   valid model.
+
+Artifacts: the script, the spec (`openmc_model_spec`, with token usage), the checks
+(`openmc_validation`) and the x-y and x-z plots. A build costs 2–5 LLM calls.
 
 ### Isolation
 
@@ -190,8 +214,10 @@ DAGMC, MPI), a shared prebuilt image, and how a shared deployment provides the d
 | File | Purpose |
 |---|---|
 | `agent.py` | The agent: validation, the run queue, running `runner.py`, uploading artifacts, the reply. |
-| `runner.py` | Runs inside OpenMC's Python: runs the script, checks the run's size, runs OpenMC, summarizes the statepoint and tallies, plots the geometry, writes `result.json`. Never imports `prometheus_api`. |
-| `agent_card.json` | The skill and its instructions for the orchestrator. |
+| `runner.py` | Runs inside OpenMC's Python: runs the script, checks the run's size, runs OpenMC, summarizes the statepoint and tallies, plots the geometry, validates built models, writes `result.json`. Never imports `prometheus_api`. |
+| `agent_card.json` | The skills and their instructions for the orchestrator. |
+| `prompts/` | The model-building prompts and the OpenMC conventions guide. |
+| `examples/` | Reviewed example models the build step follows; the tests validate them. |
 | `Dockerfile` | The platform base image plus OpenMC and the `openmc` user. |
 | `docker-compose.yml` | The container: settings, nuclear data mount, healthcheck; the one-shot `nuclear-data` service. |
 | `fetch_nuclear_data.py` | Downloads and unpacks the nuclear data library into its volume, if missing. |
@@ -199,7 +225,7 @@ DAGMC, MPI), a shared prebuilt image, and how a shared deployment provides the d
 | `Makefile` | `make up`, `up-fg`, `down`, `logs`, `nuclear-data`. |
 | `.env.example` | Settings to copy into `.env` (git-ignored; never commit it). |
 | `tests/` | Unit tests (`test_agent.py`, `test_runner.py`, `test_fetch_nuclear_data.py`) and the integration tests. |
-| `prompts/`, `workflows/` | From the agent template; not used yet. |
+| `workflows/` | From the agent template; not used yet. |
 
 ## Platform notes
 

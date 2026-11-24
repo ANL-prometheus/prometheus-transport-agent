@@ -1,6 +1,7 @@
 """Tests for the Prometheus Transport Agent. No OpenMC needed: runner.py is replaced by fakes."""
 
 import asyncio
+import json
 import sys
 import textwrap
 from pathlib import Path
@@ -498,3 +499,185 @@ async def test_cancelled_waiter_leaves_the_queue(monkeypatch):
 
     assert log == ["a"]
     assert queue.running == 0 and not queue.waiting and not queue.per_user
+
+
+# --- transport_build_model: a fake LLM and a fake validator, no tokens or OpenMC -----
+
+SPEC = {
+    "title": "PWR pin cell",
+    "summary": "A 2D UO2 pin cell in an infinite lattice.",
+    "run_mode": "eigenvalue",
+    "geometry": "Fuel r=0.39 cm, void gap to 0.40, clad to 0.46, water in a 1.26 cm reflective box.",
+    "materials": [
+        {"name": "UO2 fuel", "density": 10.4, "density_unit": "g/cm3",
+         "composition": [{"component": "U", "fraction": 1, "fraction_type": "ao"},
+                         {"component": "O", "fraction": 2, "fraction_type": "ao"}]},
+        {"name": "Water", "density": 0.74, "density_unit": "g/cm3",
+         "composition": [{"component": "H", "fraction": 2, "fraction_type": "ao"},
+                         {"component": "O", "fraction": 1, "fraction_type": "ao"}],
+         "s_alpha_beta": ["c_H_in_H2O"]},
+    ],
+    "settings": {"particles": 10000, "batches": 100, "inactive": 20},
+    "parameters": [
+        {"name": "enrichment", "value": 3.0, "unit": "wt%", "source": "request"},
+        {"name": "fuel density", "value": 10.4, "unit": "g/cm3", "source": "assumed",
+         "reason": "typical UO2"},
+    ],
+    "concerns": [],
+}
+
+# Reports the checks and materials a real validation would, steered by markers in
+# the script: OVERLAP fails the overlap check, LOW_DENSITY changes the fuel density.
+VALIDATE = """
+assert sys.argv[2:] == ["--validate"]
+script = (work / "model.py").read_text()
+for basis in ("xy", "xz"):
+    (work / f"geometry_{basis}.png").write_bytes(b"PNG")
+overlap = "OVERLAP" in script
+(work / "result.json").write_text(json.dumps({
+    "status": "success",
+    "checks": [{"name": "nuclear data", "passed": True, "detail": "ok"},
+               {"name": "overlaps", "passed": not overlap,
+                "detail": "Overlapping cells detected: 2, 1" if overlap else "none"}],
+    "materials": [
+        {"name": "UO2 fuel", "density_g_cm3": 5.0 if "LOW_DENSITY" in script else 10.4,
+         "elements": ["O", "U"], "s_alpha_beta": []},
+        {"name": "Water", "density_g_cm3": 0.74, "elements": ["H", "O"],
+         "s_alpha_beta": ["c_H_in_H2O"]}],
+    "settings": {"run_mode": "eigenvalue"},
+    "plots": ["geometry_xy.png", "geometry_xz.png"]}))
+"""
+
+
+@pytest.fixture
+def llm(agent, monkeypatch):
+    """Canned LLM replies, in order; records each request."""
+    fake = SimpleNamespace(replies=[], requests=[])
+
+    async def ask(context, messages, flavor):
+        fake.requests.append({"flavor": flavor, "messages": messages})
+        return fake.replies.pop(0), {"total_tokens": 100}
+
+    monkeypatch.setattr(agent, "_ask_llm", ask)
+    return fake
+
+
+def script_reply(marker: str) -> str:
+    return f"Here it is:\n```python\n# {marker}\nmodel.export_to_model_xml()\n```\n"
+
+
+async def build(agent, context, event_queue, **params):
+    return await agent._execute(
+        {"skill_id": "transport_build_model", "design_intent": "A PWR pin cell at 3% enrichment",
+         **params},
+        context, event_queue,
+    )
+
+
+async def test_build_returns_a_validated_model_with_its_assumptions(
+    agent, llm, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [json.dumps(SPEC), script_reply("GOOD")]
+
+    result = await build(agent, context, event_queue, parameters={"enrichment": "3 wt%"})
+
+    assert result["status"] == "success", result
+    assert result["valid"] and result["attempts"] == 1
+    assert result["assumptions"] == ["fuel density = 10.4 g/cm3 (typical UO2)"]
+    assert "fuel density = 10.4 g/cm3" in result["message"]
+    assert "script_artifact_id" in result["message"]
+    assert [r["flavor"] for r in llm.requests] == ["medium", "large"]
+    assert '"enrichment": "3 wt%"' in llm.requests[0]["messages"][1]["content"]
+    script, *plots = agent.uploads
+    assert script["mime_type"] == "text/x-python"
+    assert script["data"].decode() == "# GOOD\nmodel.export_to_model_xml()\n"
+    assert [p["mime_type"] for p in plots] == ["image/png", "image/png"]
+    spec_call, validation_call = agent.send_json_artifact.await_args_list
+    assert spec_call.kwargs["name"] == "openmc_model_spec"
+    assert spec_call.args[2]["build"]["llm_usage"] == {"total_tokens": 200}
+    assert validation_call.kwargs["name"] == "openmc_validation"
+    assert validation_call.args[2]["valid"] is True
+
+
+async def test_build_repairs_a_failed_check(agent, llm, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [json.dumps(SPEC), script_reply("OVERLAP"), script_reply("GOOD")]
+
+    result = await build(agent, context, event_queue)
+
+    assert result["status"] == "success", result
+    assert result["attempts"] == 2
+    repair = llm.requests[2]["messages"][1]["content"]
+    assert "# OVERLAP" in repair and "overlaps: Overlapping cells detected: 2, 1" in repair
+
+
+async def test_build_never_reports_a_failing_model_as_valid(
+    agent, llm, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [json.dumps(SPEC)] + [script_reply("OVERLAP")] * agent_module.MAX_BUILD_ATTEMPTS
+
+    result = await build(agent, context, event_queue)
+
+    assert result["status"] == "error"
+    assert result["valid"] is False and result["attempts"] == agent_module.MAX_BUILD_ATTEMPTS
+    assert "NOT valid" in result["error"] and "overlaps" in result["error"]
+    assert "did NOT pass validation" in agent.uploads[0]["description"]  # kept for inspection
+
+
+async def test_build_catches_a_model_that_differs_from_its_spec(
+    agent, llm, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [json.dumps(SPEC), script_reply("LOW_DENSITY"), script_reply("GOOD")]
+
+    result = await build(agent, context, event_queue)
+
+    assert result["status"] == "success" and result["attempts"] == 2
+    repair = llm.requests[2]["messages"][1]["content"]
+    assert 'matches the spec: "UO2 fuel": density 5 g/cm3 in the model, 10.4 in the spec' in repair
+
+
+async def test_build_gives_up_on_an_unusable_spec(agent, llm, context, event_queue):
+    llm.replies = ["I can't do JSON", json.dumps({**SPEC, "parameters": []})]
+
+    result = await build(agent, context, event_queue)
+
+    assert result["status"] == "error"
+    assert "usable model specification" in result["error"] and "parameters" in result["error"]
+    assert "problems" in llm.requests[1]["messages"][-1]["content"]
+
+
+def test_spec_comparison_flags_invented_materials_and_elements():
+    materials = [
+        {"name": "uo2 FUEL", "density_g_cm3": 10.4, "elements": ["O", "U", "Gd"], "s_alpha_beta": []},
+        {"name": "Water", "density_g_cm3": 0.74, "elements": ["H", "O"], "s_alpha_beta": []},
+        {"name": "Steel", "density_g_cm3": 7.9, "elements": ["Fe"], "s_alpha_beta": []},
+    ]
+
+    result = agent_module.compare_with_spec(SPEC, materials)
+
+    assert not result["passed"]
+    assert "elements differ (not in the spec: Gd)" in result["detail"]
+    assert "thermal scattering [] in the model, ['c_H_in_H2O'] in the spec" in result["detail"]
+    assert 'material "Steel" is not in the spec' in result["detail"]
+
+
+async def test_run_skill_runs_a_script_artifact(agent, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, SUCCESS))
+    saved = tmp_path / "model.py"
+    saved.write_text(PINCELL)
+
+    async def resolve(artifact_id, **kw):
+        assert artifact_id == "art-5"
+        return saved
+
+    monkeypatch.setattr(agent, "get_artifact_file_path", resolve)
+
+    result = await agent._execute(
+        {"skill_id": "transport_run_openmc", "script_artifact_id": "art-5"}, context, event_queue
+    )
+
+    assert result["status"] == "success", result
+    assert agent.uploads[1]["data"].decode() == PINCELL

@@ -282,3 +282,73 @@ def test_plot_results_draws_a_spectrum_from_a_statepoint(tmp_path):
     assert result["status"] == "success", result
     assert result["plot_type"] == "spectrum" and result["tally_name"] == "spectrum"
     assert (plot_dir / "tally.png").read_bytes()[:4] == b"\x89PNG"
+
+
+# --- --validate --------------------------------------------------------------------
+
+EXAMPLES = sorted((Path(__file__).resolve().parents[1] / "examples").glob("*.py"))
+
+SPHERES = """
+import openmc
+fuel = openmc.Material(name="fuel")
+fuel.add_element("U", 1, enrichment=5)
+fuel.add_element("O", 2)
+fuel.set_density("g/cm3", 10)
+water = openmc.Material(name="water")
+water.add_element("H", 2)
+water.add_element("O", 1)
+water.set_density("g/cm3", 1)
+water.add_s_alpha_beta("c_H_in_H2O")
+{extra}
+s1, s2 = openmc.Sphere(r=1), openmc.Sphere(r=2)
+outer = openmc.Sphere(r=5, boundary_type="vacuum")
+cells = [openmc.Cell(fill=fuel, region={fuel_region}), openmc.Cell(fill=water, region={water_region})]
+model = openmc.Model(openmc.Geometry(cells), openmc.Materials([fuel, water]))
+model.settings.particles, model.settings.batches, model.settings.inactive = 1000, 10, 5
+model.export_to_model_xml()
+"""
+
+
+def validate(tmp_path: Path, script: str) -> dict:
+    (tmp_path / "model.py").write_text(script)
+    cwd = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        runner.main(tmp_path, validate_only=True)
+    finally:
+        os.chdir(cwd)
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "success", result
+    return {c["name"]: c for c in result["checks"]} | {"_result": result}
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+@pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: p.stem)
+def test_the_examples_pass_validation(tmp_path, example):
+    checks = validate(tmp_path, example.read_text())
+
+    failed = {name: c["detail"] for name, c in checks.items() if name != "_result" and not c["passed"]}
+    assert not failed
+    result = checks["_result"]
+    assert result["plots"] == ["geometry_xy.png", "geometry_xz.png"]
+    assert all(m["density_g_cm3"] and m["elements"] for m in result["materials"])
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+@pytest.mark.parametrize(
+    "fuel_region, water_region, extra, failing",
+    [
+        ("-s2", "+s1 & -outer", "", {"overlaps in plots", "overlaps", "short test run"}),
+        ("-s1", "+s2 & -outer", "", {"lost particles", "short test run"}),
+        ("-s1", "+s1 & -outer", 'fuel.add_nuclide("Tc95", 0.01)', {"nuclear data", "geometry and test run"}),
+    ],
+    ids=["overlap", "gap", "missing nuclide"],
+)
+def test_validation_catches_planted_errors(tmp_path, fuel_region, water_region, extra, failing):
+    script = SPHERES.format(fuel_region=fuel_region, water_region=water_region, extra=extra)
+
+    checks = validate(tmp_path, script)
+
+    assert {name for name, c in checks.items() if name != "_result" and not c["passed"]} == failing

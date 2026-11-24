@@ -54,6 +54,7 @@ COPY agent.py /app/agent.py
 COPY runner.py /app/runner.py
 COPY agent_card.json /app/agent_card.json
 COPY prompts /app/prompts
+COPY examples /app/examples
 COPY workflows /app/workflows
 
 # Port is configured via the AGENT_PORT environment variable (default 8000).

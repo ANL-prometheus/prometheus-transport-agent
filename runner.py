@@ -5,6 +5,7 @@ Usage (inside the container, from the OpenMC conda env, never prometheus_api's):
     /opt/openmc/bin/python /app/runner.py <workdir>
     /opt/openmc/bin/python /app/runner.py <workdir> --plot   # plot only, no transport
     /opt/openmc/bin/python /app/runner.py <workdir> --plot-results   # plot a tally
+    /opt/openmc/bin/python /app/runner.py <workdir> --validate   # check a built model
 
 The working directory holds ``model.py``, the user's (or orchestrator's) script.
 The script builds the model and exports the XML inputs. A call to
@@ -31,6 +32,7 @@ The agent reads only ``result.json``; stdout and stderr are captured by the agen
 import json
 import math
 import os
+import re
 import runpy
 import sys
 import time
@@ -280,11 +282,13 @@ def plot_geometry(
     origin=None,
     width=None,
     color_by: str = "material",
+    filename: str = PLOT,
+    show_overlaps: bool = False,
 ) -> dict:
     """Draw a slice of the geometry, coloured by material or cell, with a legend.
     By default it is the x-y slice through the centre of the geometry. Void cells are
-    very pale grey; anything outside the geometry is white. Returns the file name
-    and the slice actually drawn."""
+    very pale grey; anything outside the geometry is white; with show_overlaps,
+    overlapping cells are red. Returns the file name and the slice actually drawn."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -305,18 +309,215 @@ def plot_geometry(
         colors = {k: palette[i % len(palette)] for i, k in enumerate(keys)}
         ax = model.plot(
             basis=basis, origin=origin, width=width, pixels=pixels,
-            color_by=color_by, colors=colors, legend=True,
+            color_by=color_by, colors=colors, legend=True, show_overlaps=show_overlaps,
         )
         _shade_void(model, ax, basis=basis, origin=origin, width=width, pixels=pixels)
     normal = "xyz"[BASIS_AXES[basis][2]]
     ax.set_title(
         f"Geometry, {basis[0]}-{basis[1]} slice at {normal} = "
         f"{origin[BASIS_AXES[basis][2]]:g} cm (coloured by {color_by})"
+        + (", overlaps in red" if show_overlaps else "")
     )
-    ax.figure.savefig(workdir / PLOT, dpi=100, bbox_inches="tight")
+    ax.figure.savefig(workdir / filename, dpi=100, bbox_inches="tight")
     plt.close(ax.figure)
-    return {"geometry_plot": PLOT, "basis": basis, "origin": list(origin), "width": list(width),
-            "color_by": color_by}
+    return {"geometry_plot": filename, "basis": basis, "origin": list(origin),
+            "width": list(width), "color_by": color_by}
+
+
+# --- Validation (--validate): checks on a built model, without a real run -----------
+
+OVERLAP = -4  # in slice data with show_overlaps: a point inside more than one cell
+DEBUG_DIR = "debug"
+DEBUG_PARTICLES = 1000
+DEBUG_BATCHES = 3
+
+
+def _check(name: str, passed: bool, detail: str) -> dict:
+    return {"name": name, "passed": bool(passed), "detail": detail}
+
+
+def _element(nuclide: str) -> str:
+    """'U235' -> 'U', 'Am242_m1' -> 'Am'."""
+    return re.match(r"[A-Z][a-z]?", nuclide).group(0)
+
+
+def describe_materials(model) -> list[dict]:
+    """What the model's materials actually contain, for comparison with the spec."""
+    described = []
+    for mat in model.materials:
+        try:
+            density = round(float(mat.get_mass_density()), 6)
+        except Exception:  # e.g. no density at all; reported by the densities check
+            density = None
+        nuclides = {n.name: n.percent for n in mat.nuclides}
+        described.append(
+            {
+                "id": int(mat.id),
+                "name": mat.name or "",
+                "density_g_cm3": density,
+                "elements": sorted({_element(n) for n in nuclides}),
+                "nuclides": nuclides,
+                "s_alpha_beta": sorted(name for name, _ in mat._sab),
+                "temperature_K": mat.temperature,
+            }
+        )
+    return described
+
+
+def _library_names() -> set[str] | None:
+    import openmc.data
+
+    path = os.getenv("OPENMC_CROSS_SECTIONS")
+    if not path or not Path(path).is_file():
+        return None
+    library = openmc.data.DataLibrary.from_xml(path)
+    return {name for lib in library.libraries for name in lib["materials"]}
+
+
+def _check_nuclear_data(model) -> dict:
+    available = _library_names()
+    if available is None:
+        return _check("nuclear data", False, "OPENMC_CROSS_SECTIONS is not set, so nothing could be checked.")
+    missing = set()
+    for mat in model.materials:
+        missing |= {n.name for n in mat.nuclides if n.name not in available}
+        missing |= {name for name, _ in mat._sab if name not in available}
+    if missing:
+        return _check("nuclear data", False, f"Not in the nuclear data library: {', '.join(sorted(missing))}.")
+    return _check("nuclear data", True, "Every nuclide and thermal scattering table is in the library.")
+
+
+def _check_densities(materials: list[dict]) -> dict:
+    bad = [m["name"] or f"material {m['id']}" for m in materials if not m["density_g_cm3"]]
+    if bad:
+        return _check("densities", False, f"No usable density: {', '.join(bad)}.")
+    return _check("densities", True, "Every material has a density.")
+
+
+def _check_settings(model) -> dict:
+    s = model.settings
+    problems = []
+    if not s.particles or not s.batches:
+        problems.append("particles and batches must both be set")
+    if s.run_mode == "eigenvalue":
+        if s.inactive is None:
+            problems.append("eigenvalue runs need inactive batches")
+        elif s.batches and s.inactive >= s.batches:
+            problems.append(f"inactive ({s.inactive}) must be less than batches ({s.batches})")
+    elif s.source is None or not s.source:
+        problems.append("fixed-source runs need a source")
+    if problems:
+        return _check("run settings", False, "; ".join(problems).capitalize() + ".")
+    return _check(
+        "run settings", True,
+        f"{s.run_mode}: {s.batches} batches"
+        + (f", {s.inactive} inactive" if s.run_mode == "eigenvalue" else "")
+        + f", {s.particles} particles per batch.",
+    )
+
+
+def _check_plot_overlaps(model) -> dict:
+    """Overlaps in the central x-y and x-z slices, found by the plotter."""
+    import numpy as np
+
+    found = []
+    for basis in ("xy", "xz"):
+        origin, width = slice_defaults(model, basis)
+        ids, _ = model.slice_data(
+            origin=origin, width=width, pixels=_pixels(width), basis=basis,
+            show_overlaps=True, include_properties=False,
+        )
+        if np.any(ids[..., 0] == OVERLAP):
+            found.append(f"{basis[0]}-{basis[1]}")
+    if found:
+        return _check("overlaps in plots", False,
+                      f"Overlapping cells in the central {' and '.join(found)} slice(s); they are red in the plots.")
+    return _check("overlaps in plots", True, "No overlaps in the central x-y and x-z slices.")
+
+
+def _debug_run(model, workdir: Path, real_run) -> list[dict]:
+    """A short run in OpenMC's geometry-debug mode: finds overlapping cells and
+    regions no cell covers (lost particles) anywhere particles go."""
+    import openmc
+
+    names = ("overlaps", "lost particles", "short test run")
+    if real_run is None:
+        return [_check(n, False, "OpenMC is not installed in this Python environment.") for n in names]
+    s = model.settings
+    s.particles, s.batches = DEBUG_PARTICLES, DEBUG_BATCHES
+    if s.run_mode == "eigenvalue":
+        s.inactive = 1
+    model.tallies = openmc.Tallies()  # not needed, and they slow the run
+    debug = workdir / DEBUG_DIR
+    debug.mkdir(exist_ok=True)
+    model.export_to_model_xml(debug / "model.xml")
+    run = f"{DEBUG_BATCHES} batches of {DEBUG_PARTICLES} particles in geometry-debug mode"
+    try:
+        real_run(geometry_debug=True, output=False, cwd=str(debug))
+    except Exception as exc:
+        message = " ".join(str(exc).split())
+        message = message.split(" ERROR: ")[0]  # OpenMC repeats the message
+        if "Overlapping cells" in message:
+            return [_check("overlaps", False, f"{message} (cell IDs)."),
+                    _check("lost particles", True, "Not reached: the run stopped at the overlap."),
+                    _check("short test run", False, "Stopped by the overlap.")]
+        if "lost particles" in message:
+            return [_check("overlaps", True, "None found before the run stopped."),
+                    _check("lost particles", False,
+                           f"{message} Some region is covered by no cell, or a boundary is missing."),
+                    _check("short test run", False, "Stopped by lost particles.")]
+        return [_check("overlaps", True, "None found before the run stopped."),
+                _check("lost particles", True, "None before the run stopped."),
+                _check("short test run", False, message[-1500:])]
+    return [_check("overlaps", True, f"None found in {run}."),
+            _check("lost particles", True, f"None in {run}."),
+            _check("short test run", True, f"Completed {run}.")]
+
+
+def validate(workdir: Path, real_run) -> dict:
+    """Check the exported model without running it for real. Every check is
+    reported; the agent decides what to do about the failures."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = _load_model(workdir)
+        materials = describe_materials(model)
+        checks = [
+            _check_nuclear_data(model),
+            _check_densities(materials),
+            _check_settings(model),
+        ]
+        settings = {
+            "run_mode": model.settings.run_mode,
+            "particles": model.settings.particles,
+            "batches": model.settings.batches,
+            "inactive": model.settings.inactive,
+        }
+    result = {"status": "success", "checks": checks, "materials": materials,
+              "settings": settings, "plots": []}
+    # Plots and runs load the materials into OpenMC's library, which ends this
+    # process on a missing nuclide or density: check those first.
+    if not all(c["passed"] for c in checks[:2]):
+        checks.append(_check("geometry and test run", False,
+                             "Skipped: fix the nuclear data and densities first."))
+        return result
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        checks.append(_check_plot_overlaps(model))
+    plot_errors = []
+    for basis in ("xy", "xz"):
+        try:
+            result["plots"].append(plot_geometry(
+                workdir, basis=basis, filename=f"geometry_{basis}.png", show_overlaps=True
+            )["geometry_plot"])
+        except Exception as exc:
+            plot_errors.append(f"{basis}: {type(exc).__name__}: {exc}")
+    checks.append(_check("geometry plots", not plot_errors,
+                         "; ".join(plot_errors) or "x-y and x-z slices drawn."))
+    # Last: it changes the model's settings.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        checks += _debug_run(_load_model(workdir), workdir, real_run)
+    return result
 
 
 class PlotError(Exception):
@@ -472,10 +673,13 @@ def plot_tally(
             "plot_type": plot_type, "series": list(values)}
 
 
-def main(workdir: Path, plot_only: bool = False, plot_results: bool = False) -> int:
+def main(
+    workdir: Path, plot_only: bool = False, plot_results: bool = False, validate_only: bool = False
+) -> int:
     """Run the script and OpenMC. With plot_only, build the model and plot its
     geometry instead; with plot_results, plot a tally from statepoint.h5 (no
-    script). Options come from plot_options.json."""
+    script); with validate_only, build the model and check it (validate()).
+    Plot options come from plot_options.json."""
     if plot_results:
         options_path = workdir / PLOT_OPTIONS
         options = json.loads(options_path.read_text()) if options_path.is_file() else {}
@@ -510,6 +714,11 @@ def main(workdir: Path, plot_only: bool = False, plot_results: bool = False) -> 
             "The script produced no OpenMC XML inputs. "
             "End it with model.export_to_model_xml().",
         )
+    if validate_only:
+        try:
+            return _write(workdir, validate(workdir, real_run))
+        except Exception:
+            return _error(workdir, "validate", traceback.format_exc(limit=6))
     if plot_only:
         options_path = workdir / PLOT_OPTIONS
         options = json.loads(options_path.read_text()) if options_path.is_file() else {}
@@ -548,4 +757,5 @@ if __name__ == "__main__":
     # Relative paths in the user's script resolve inside the workdir.
     os.chdir(workdir)
     flags = sys.argv[2:]
-    sys.exit(main(workdir, plot_only="--plot" in flags, plot_results="--plot-results" in flags))
+    sys.exit(main(workdir, plot_only="--plot" in flags, plot_results="--plot-results" in flags,
+                  validate_only="--validate" in flags))

@@ -15,8 +15,11 @@ Prometheus Transport Agent: OpenMC for the Prometheus platform (minimal, task 14
 
 Runs an OpenMC Monte Carlo model given as a Python script and returns k-eff
 with its statistical uncertainty, plus the statepoint and the script as
-artifacts. No model-building skills yet: the caller (usually the orchestrator)
-writes the script.
+artifacts. It can also build a model from a design intent
+(transport_build_model): the agent's own LLM writes a specification that lists
+every assumption, writes the script from it, and the runner validates the model
+(overlaps, lost particles, nuclear data, spec vs model), repairing it until the
+checks pass or the attempts run out.
 
 The script runs in a separate process (runner.py, in the OpenMC conda env) as an
 unprivileged user, with an environment that holds no platform secrets, in a
@@ -33,6 +36,7 @@ import json
 import logging
 import os
 import pwd
+import re
 import shutil
 import signal
 import subprocess
@@ -61,10 +65,22 @@ MAX_SCRIPT_BYTES = 200_000
 RUN_SKILL = "transport_run_openmc"
 PLOT_SKILL = "transport_plot_geometry"
 RESULTS_SKILL = "transport_plot_results"
+BUILD_SKILL = "transport_build_model"
 PLOT_TIMEOUT_S = 60.0
 PROGRESS_INTERVAL_S = 5.0
 QUEUE_POLL_S = 1.0
 OUTPUT_TAIL_CHARS = 3000
+
+# Building models (transport_build_model).
+PROMPTS = Path(__file__).with_name("prompts")
+EXAMPLES = Path(__file__).with_name("examples")
+MAX_INTENT_CHARS = 20_000
+MAX_BUILD_ATTEMPTS = 3  # scripts written per build: the first plus repairs
+VALIDATE_TIMEOUT_S = 180.0
+SPEC_FLAVOR = "medium"  # LLM flavors, mapped to models by LLM_CONFIG_PROFILE
+SCRIPT_FLAVOR = "large"
+DENSITY_TOLERANCE = 0.01  # relative; spec vs model
+PARAMETER_SOURCES = ("request", "document", "assumed")
 
 
 def _env_number(name: str, default: float) -> float:
@@ -260,6 +276,143 @@ def plot_options(params: dict[str, Any]) -> tuple[dict[str, Any] | None, str | N
     return options, None
 
 
+def check(name: str, passed: bool, detail: str) -> dict[str, Any]:
+    """One validation check, in the same shape as runner.py's."""
+    return {"name": name, "passed": bool(passed), "detail": detail}
+
+
+def parse_json_object(text: str) -> Any:
+    """The JSON object in an LLM reply, or None."""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        return None
+    try:
+        return json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+
+
+def extract_python(text: str) -> str:
+    """The script in an LLM reply: its ```python block, or the whole reply."""
+    blocks = re.findall(r"```(?:python|py)?[ \t]*\n(.*?)```", text, re.S)
+    return (max(blocks, key=len) if blocks else text).strip() + "\n"
+
+
+def spec_problems(spec: Any) -> list[str]:
+    """What is missing or malformed in a model specification."""
+    if not isinstance(spec, dict):
+        return ["the reply is not a JSON object"]
+    problems = []
+    for key in ("title", "summary", "geometry"):
+        if not isinstance(spec.get(key), str) or not spec[key].strip():
+            problems.append(f'"{key}" must be a non-empty string')
+    if spec.get("run_mode") not in ("eigenvalue", "fixed source"):
+        problems.append('"run_mode" must be "eigenvalue" or "fixed source"')
+    materials = spec.get("materials")
+    if not isinstance(materials, list) or not materials:
+        problems.append('"materials" must be a non-empty list')
+        materials = []
+    names = [m.get("name") for m in materials if isinstance(m, dict)]
+    if len(names) != len(set(names)):
+        problems.append("material names must be unique")
+    for i, m in enumerate(materials):
+        label = f"material {m.get('name') or i + 1}" if isinstance(m, dict) else f"material {i + 1}"
+        if not isinstance(m, dict) or not m.get("name"):
+            problems.append(f"{label}: needs a name")
+            continue
+        if not isinstance(m.get("density"), (int, float)) or m["density"] <= 0:
+            problems.append(f"{label}: needs a positive density")
+        comp = m.get("composition")
+        if not isinstance(comp, list) or not comp or not all(
+            isinstance(c, dict) and c.get("component") and isinstance(c.get("fraction"), (int, float))
+            for c in comp
+        ):
+            problems.append(f"{label}: needs a composition of components with fractions")
+        elif len({c.get("fraction_type", "ao") for c in comp}) > 1:
+            problems.append(f"{label}: use one fraction_type (ao or wo) for all components")
+    settings = spec.get("settings")
+    if not isinstance(settings, dict) or not all(
+        isinstance(settings.get(k), (int, float)) and settings[k] > 0 for k in ("particles", "batches")
+    ):
+        problems.append('"settings" needs positive "particles" and "batches"')
+    elif spec.get("run_mode") == "eigenvalue" and not isinstance(settings.get("inactive"), (int, float)):
+        problems.append('"settings" needs "inactive" for an eigenvalue run')
+    params = spec.get("parameters")
+    if not isinstance(params, list) or not params:
+        problems.append('"parameters" must list every value the model uses')
+        params = []
+    for p in params:
+        if not isinstance(p, dict) or not p.get("name") or "value" not in p:
+            problems.append("each parameter needs a name and a value")
+        elif p.get("source") not in PARAMETER_SOURCES:
+            problems.append(f'parameter {p["name"]}: "source" must be one of {", ".join(PARAMETER_SOURCES)}')
+        elif p["source"] == "assumed" and not p.get("reason"):
+            problems.append(f'parameter {p["name"]} is assumed: give a "reason"')
+    return problems
+
+
+def _element(component: str) -> str:
+    """'U235' -> 'U', 'Zr' -> 'Zr'."""
+    match = re.match(r"[A-Z][a-z]?", str(component))
+    return match.group(0) if match else str(component)
+
+
+def compare_with_spec(spec: dict[str, Any], materials: list[dict[str, Any]]) -> dict[str, Any]:
+    """Check that the model's materials are the spec's: same names, densities,
+    elements and thermal scattering tables, and no materials the spec lacks."""
+    model = {(m.get("name") or "").strip().casefold(): m for m in materials}
+    problems = []
+    for want in spec.get("materials") or []:
+        name = str(want.get("name", ""))
+        have = model.pop(name.strip().casefold(), None)
+        if have is None:
+            problems.append(f'no material named "{name}" in the model')
+            continue
+        unit = str(want.get("density_unit") or "g/cm3").replace(" ", "")
+        if unit == "g/cm3" and have.get("density_g_cm3"):
+            ratio = have["density_g_cm3"] / float(want["density"])
+            if abs(ratio - 1) > DENSITY_TOLERANCE:
+                problems.append(
+                    f'"{name}": density {have["density_g_cm3"]:g} g/cm3 in the model, '
+                    f'{want["density"]:g} in the spec'
+                )
+        wanted = {_element(c.get("component")) for c in want.get("composition") or []}
+        got = set(have.get("elements") or [])
+        if wanted != got:
+            extra, missing = sorted(got - wanted), sorted(wanted - got)
+            detail = "; ".join(
+                part for part in (
+                    f"not in the spec: {', '.join(extra)}" if extra else "",
+                    f"missing: {', '.join(missing)}" if missing else "",
+                ) if part
+            )
+            problems.append(f'"{name}": elements differ ({detail})')
+        if set(want.get("s_alpha_beta") or []) != set(have.get("s_alpha_beta") or []):
+            problems.append(
+                f'"{name}": thermal scattering {sorted(have.get("s_alpha_beta") or [])} in the '
+                f'model, {sorted(want.get("s_alpha_beta") or [])} in the spec'
+            )
+    for extra in model.values():
+        problems.append(f'material "{extra.get("name")}" is not in the spec')
+    if problems:
+        return check("matches the spec", False, "; ".join(problems) + ".")
+    return check("matches the spec", True, "Materials, densities, elements and thermal scattering match the spec.")
+
+
+def assumption_lines(spec: dict[str, Any]) -> list[str]:
+    """The assumed parameters, one readable line each."""
+    lines = []
+    for p in spec.get("parameters") or []:
+        if p.get("source") == "assumed":
+            unit = f" {p['unit']}" if p.get("unit") else ""
+            lines.append(f"{p['name']} = {p['value']}{unit} ({p.get('reason', 'no reason given')})")
+    return lines
+
+
+def read_text(path: Path) -> str:
+    return path.read_text() if path.is_file() else ""
+
+
 class OpenMCRunWorker(PrometheusWorker):
     """Runs runner.py on a worker thread and reports progress while it runs."""
 
@@ -331,14 +484,36 @@ class PrometheusTransportAgent(PrometheusAgent):
             return await self._plot(params, context, event_queue)
         if skill == RESULTS_SKILL:
             return await self._plot_results(params, context, event_queue)
+        if skill == BUILD_SKILL:
+            return await self._build(params, context, event_queue)
         if skill != RUN_SKILL:
             return {"status": "error", "error": f"Unknown skill: {skill}"}
 
-        script = params.get("script")
-        problem = script_problem(script)
+        script, problem = await self._script_from(params, context)
         if problem:
             return {"status": "error", "error": problem}
 
+        go_background = self._backgrounder(context, event_queue)
+
+        async def on_wait(ahead: int) -> None:
+            await go_background(f"Waiting for a free OpenMC slot: {ahead} run(s) ahead.")
+
+        try:
+            async with self.run_queue.slot(self._user(), on_wait):
+                return await self._run(script, context, event_queue, go_background)
+        except RunRefused as exc:
+            return {"status": "error", "error": str(exc), "retryable": True}
+
+    def _user(self) -> str:
+        # The verified identity, not params["user_id"]: the SDK fills that in only
+        # when the request lacks it, so a model-supplied value would win.
+        return self.current_user_id() or "local"
+
+    def _backgrounder(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> Callable[[str], Awaitable[None]]:
+        """A go_background(message): hands the request to the background the first
+        time, and only updates its status after that."""
         backgrounded = False
 
         async def go_background(message: str) -> None:
@@ -351,17 +526,26 @@ class PrometheusTransportAgent(PrometheusAgent):
             backgrounded = True
             await self.declare_long_running(context, event_queue, message=message)
 
-        async def on_wait(ahead: int) -> None:
-            await go_background(f"Waiting for a free OpenMC slot: {ahead} run(s) ahead.")
+        return go_background
 
-        # The verified identity, not params["user_id"]: the SDK fills that in only
-        # when the request lacks it, so a model-supplied value would win.
-        user = self.current_user_id() or "local"
-        try:
-            async with self.run_queue.slot(user, on_wait):
-                return await self._run(script, context, event_queue, go_background)
-        except RunRefused as exc:
-            return {"status": "error", "error": str(exc), "retryable": True}
+    async def _script_from(
+        self, params: dict[str, Any], context: RequestContext
+    ) -> tuple[str, str | None]:
+        """The script from `script` or `script_artifact_id`, or an error message."""
+        artifact_id = params.get("script_artifact_id")
+        script = params.get("script")
+        if artifact_id:
+            try:
+                path = await self.get_artifact_file_path(
+                    str(artifact_id), context=context, artifacts=params.get("artifacts")
+                )
+                script = path.read_text()
+            except (FileNotFoundError, ValueError, UnicodeDecodeError) as exc:
+                return "", f"Could not read script artifact: {exc}"
+        problem = script_problem(script)
+        if problem:
+            return "", f"{problem} (or a script_artifact_id)"
+        return script, None
 
     async def _run(
         self,
@@ -396,19 +580,9 @@ class PrometheusTransportAgent(PrometheusAgent):
     ) -> dict[str, Any]:
         """transport_plot_geometry: build the model from a script (or a previous run's
         script artifact) and plot a slice of it, without running transport."""
-        artifact_id = params.get("script_artifact_id")
-        script = params.get("script")
-        if artifact_id:
-            try:
-                path = await self.get_artifact_file_path(
-                    str(artifact_id), context=context, artifacts=params.get("artifacts")
-                )
-                script = path.read_text()
-            except (FileNotFoundError, ValueError, UnicodeDecodeError) as exc:
-                return {"status": "error", "error": f"Could not read script artifact: {exc}"}
-        problem = script_problem(script)
+        script, problem = await self._script_from(params, context)
         if problem:
-            return {"status": "error", "error": f"{problem} (or a script_artifact_id)"}
+            return {"status": "error", "error": problem}
         options, problem = plot_options(params)
         if problem:
             return {"status": "error", "error": problem}
@@ -635,6 +809,287 @@ class PrometheusTransportAgent(PrometheusAgent):
         elif result.get("plot_error"):
             reply["plot_error"] = result["plot_error"]
         return reply
+
+    # --- transport_build_model ------------------------------------------------------
+
+    async def _build(
+        self, params: dict[str, Any], context: RequestContext, event_queue: EventQueue
+    ) -> dict[str, Any]:
+        """transport_build_model: design intent -> spec -> script -> validated model."""
+        intent = params.get("design_intent")
+        if not isinstance(intent, str) or not intent.strip():
+            return {"status": "error", "error": "design_intent is required: the user's description of the model"}
+        if len(intent) > MAX_INTENT_CHARS:
+            return {"status": "error", "error": f"design_intent is longer than {MAX_INTENT_CHARS} characters"}
+        fixed = params.get("parameters") or {}
+        if not isinstance(fixed, dict):
+            return {"status": "error", "error": "parameters must be an object of name: value"}
+
+        go_background = self._backgrounder(context, event_queue)
+        task = asyncio.create_task(
+            self._build_model(intent.strip(), fixed, context, event_queue, go_background)
+        )
+        try:
+            done, _ = await asyncio.wait({task}, timeout=background_after_s())
+            if not done:
+                await go_background("Building and checking the model; the result will follow.")
+            return await task
+        except RunRefused as exc:
+            return {"status": "error", "error": str(exc), "retryable": True}
+        except asyncio.CancelledError:
+            task.cancel()
+            with suppress(asyncio.CancelledError, RunRefused):
+                await task
+            raise
+
+    async def _ask_llm(
+        self, context: RequestContext, messages: list[dict[str, str]], flavor: str
+    ) -> tuple[str, dict[str, Any]]:
+        """One chat completion with the agent's own LLM: (text, token usage)."""
+        async with self.llm_client(context) as llm:
+            response = await llm.chat(messages, model=flavor)
+        return response.text or "", dict(response.usage or {})
+
+    async def _specify(
+        self,
+        context: RequestContext,
+        intent: str,
+        fixed: dict[str, Any],
+        usage: Counter,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """The model specification from the design intent, or an error message."""
+        request = f"Design intent:\n{intent}"
+        if fixed:
+            request += (
+                "\n\nParameters already fixed by the caller (use them exactly, source "
+                f'"request"):\n{json.dumps(fixed, indent=2)}'
+            )
+        messages = [
+            {
+                "role": "system",
+                "content": read_text(PROMPTS / "build_spec.md")
+                + "\n\n# OpenMC conventions\n\n"
+                + read_text(PROMPTS / "openmc_model_guide.md"),
+            },
+            {"role": "user", "content": request},
+        ]
+        problems: list[str] = []
+        for _ in range(2):  # one retry with the problems
+            text, used = await self._ask_llm(context, messages, SPEC_FLAVOR)
+            usage.update({k: v for k, v in used.items() if isinstance(v, int)})
+            spec = parse_json_object(text)
+            problems = spec_problems(spec)
+            if not problems:
+                return spec, None
+            messages += [
+                {"role": "assistant", "content": text},
+                {
+                    "role": "user",
+                    "content": "That specification has problems:\n- "
+                    + "\n- ".join(problems)
+                    + "\nReply with the corrected JSON object only.",
+                },
+            ]
+        return None, "Could not write a usable model specification: " + "; ".join(problems)
+
+    async def _write_script(
+        self,
+        context: RequestContext,
+        spec: dict[str, Any],
+        previous: str | None,
+        failed: list[dict[str, Any]],
+        usage: Counter,
+    ) -> str:
+        """The OpenMC script for the spec; with a previous script and its failed
+        checks, a repaired version of it."""
+        examples = "\n\n".join(
+            f"## {path.name}\n\n```python\n{path.read_text()}```"
+            for path in sorted(EXAMPLES.glob("*.py"))
+        )
+        system = (
+            read_text(PROMPTS / "build_script.md")
+            + "\n\n# OpenMC conventions\n\n"
+            + read_text(PROMPTS / "openmc_model_guide.md")
+            + "\n\n# Examples (reviewed, working scripts)\n\n"
+            + examples
+        )
+        request = f"Specification:\n```json\n{json.dumps(spec, indent=2)}\n```"
+        if previous:
+            request += (
+                f"\n\nPrevious script:\n```python\n{previous}```\n\nIt failed these checks:\n- "
+                + "\n- ".join(f"{c['name']}: {c['detail']}" for c in failed)
+            )
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": request}]
+        text, used = await self._ask_llm(context, messages, SCRIPT_FLAVOR)
+        usage.update({k: v for k, v in used.items() if isinstance(v, int)})
+        return extract_python(text)
+
+    async def _validate_script(
+        self, script: str, context: RequestContext, event_queue: EventQueue
+    ) -> tuple[dict[str, Any], Path, Path]:
+        """Run runner.py --validate on the script. Returns (validation, root, workdir);
+        the caller deletes root."""
+        root, workdir = make_workdir({"model.py": script})
+        worker = OpenMCRunWorker(workdir, root, VALIDATE_TIMEOUT_S, args=("--validate",))
+        run = await self.run_worker(worker, context, event_queue)
+        result = run["result"] or {}
+        output = (run["stderr_tail"] or run["stdout_tail"])[-1500:]
+        validation: dict[str, Any] = {"checks": [], "materials": [], "settings": {}, "plots": []}
+        if run["outcome"] != "finished":
+            what = run["outcome"].replace("_", " ")
+            validation["checks"] = [check("validation", False, f"Validation {what} after {run['elapsed_s']} s.")]
+        elif result.get("status") == "success":
+            validation.update({k: result.get(k) or validation[k] for k in validation})
+            validation["checks"] = [check("script runs", True, "The script builds and exports the model.")]
+            validation["checks"] += result.get("checks") or []
+        elif result.get("stage") == "script":
+            validation["checks"] = [check("script runs", False, str(result.get("error")))]
+        else:
+            error = result.get("error") or f"The validator exited with status {run['returncode']}: {output}"
+            validation["checks"] = [check("validation", False, str(error))]
+        return validation, root, workdir
+
+    async def _build_model(
+        self,
+        intent: str,
+        fixed: dict[str, Any],
+        context: RequestContext,
+        event_queue: EventQueue,
+        go_background: Callable[[str], Awaitable[None]],
+    ) -> dict[str, Any]:
+        usage: Counter = Counter()
+
+        async def status(message: str) -> None:
+            await self.send_status_update(context=context, event_queue=event_queue, message=message)
+
+        async def on_wait(ahead: int) -> None:
+            await go_background(f"Waiting for a free OpenMC slot to check the model: {ahead} run(s) ahead.")
+
+        await status("Writing the model specification…")
+        spec, error = await self._specify(context, intent, fixed, usage)
+        if spec is None:
+            return {"status": "error", "error": error}
+
+        script, failed = "", []
+        validation: dict[str, Any] = {}
+        attempts: list[dict[str, Any]] = []
+        root = workdir = None
+        try:
+            for attempt in range(1, MAX_BUILD_ATTEMPTS + 1):
+                await status(f"Writing the OpenMC script (attempt {attempt} of {MAX_BUILD_ATTEMPTS})…")
+                script = await self._write_script(context, spec, script or None, failed, usage)
+                if root:
+                    shutil.rmtree(root, ignore_errors=True)
+                    root = workdir = None
+                problem = script_problem(script)
+                if problem:
+                    validation = {"checks": [check("script runs", False, problem)],
+                                  "materials": [], "settings": {}, "plots": []}
+                else:
+                    await status("Checking the model: nuclear data, overlaps, lost particles…")
+                    async with self.run_queue.slot(self._user(), on_wait):
+                        validation, root, workdir = await self._validate_script(script, context, event_queue)
+                if validation["materials"]:
+                    validation["checks"].append(compare_with_spec(spec, validation["materials"]))
+                failed = [c for c in validation["checks"] if not c["passed"]]
+                attempts.append({"attempt": attempt, "failed": [c["name"] for c in failed]})
+                if not failed:
+                    break
+            return await self._report_build(
+                spec, script, validation, failed, attempts, usage, workdir, context, event_queue
+            )
+        finally:
+            if root:
+                shutil.rmtree(root, ignore_errors=True)
+
+    async def _report_build(
+        self,
+        spec: dict[str, Any],
+        script: str,
+        validation: dict[str, Any],
+        failed: list[dict[str, Any]],
+        attempts: list[dict[str, Any]],
+        usage: Counter,
+        workdir: Path | None,
+        context: RequestContext,
+        event_queue: EventQueue,
+    ) -> dict[str, Any]:
+        """Upload the model, its spec, the validation and the plots; write the reply."""
+        valid = not failed
+        out = Path(tempfile.mkdtemp(prefix="openmc-build-"))
+        try:
+            script_path = out / "model.py"
+            script_path.write_text(script)
+            script_ref = await self._upload(
+                context, event_queue, path=script_path, mime_type="text/x-python",
+                description=f"OpenMC model script: {spec['title']}"
+                + ("" if valid else " (did NOT pass validation)"),
+            )
+            plot_ids = []
+            for name in validation.get("plots") or []:
+                path = workdir / name if workdir else None
+                if path and path.is_file():
+                    basis = name.removeprefix("geometry_").removesuffix(".png")
+                    ref = await self._upload(
+                        context, event_queue, path=path, mime_type="image/png",
+                        description=f"Geometry of {spec['title']}: {basis[0]}-{basis[1]} slice, "
+                        "coloured by material, overlaps in red",
+                    )
+                    plot_ids.append(ref.artifact_id)
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+
+        build = {"valid": valid, "attempts": attempts, "llm_usage": dict(usage)}
+        spec_id = await self.send_json_artifact(
+            context, event_queue, {**spec, "build": build}, name="openmc_model_spec",
+            description=f"Model specification and assumptions: {spec['title']}",
+            catalog_artifact=True,
+        )
+        validation_id = await self.send_json_artifact(
+            context, event_queue,
+            {"valid": valid, **{k: validation.get(k) for k in ("checks", "materials", "settings")}},
+            name="openmc_validation", description=f"Validation checks: {spec['title']}",
+            catalog_artifact=True,
+        )
+
+        assumptions = assumption_lines(spec)
+        concerns = [c for c in spec.get("concerns") or [] if c]
+        ids = {
+            "script_artifact_id": script_ref.artifact_id,
+            "spec_artifact_id": spec_id,
+            "validation_artifact_id": validation_id,
+            "geometry_plot_artifact_ids": plot_ids,
+        }
+        details = {
+            "valid": valid,
+            "title": spec["title"],
+            "run_mode": spec["run_mode"],
+            "assumptions": assumptions,
+            "concerns": concerns,
+            "checks": [{"name": c["name"], "passed": c["passed"]} for c in validation.get("checks") or []],
+            "attempts": len(attempts),
+            **ids,
+        }
+        if not valid:
+            reasons = "; ".join(f"{c['name']}: {c['detail']}" for c in failed)
+            return {
+                "status": "error",
+                "error": (
+                    f'The model "{spec["title"]}" did not pass validation after {len(attempts)} '
+                    f"attempt(s), so it is NOT valid: {reasons} Don't run it as is: tell the user "
+                    "what failed and ask how to proceed (e.g. a clearer or simpler request)."
+                ),
+                **details,
+            }
+        n = len(validation["checks"])
+        message = f'Built "{spec["title"]}": {spec["summary"]} All {n} validation checks passed'
+        message += f" (after {len(attempts)} attempts)." if len(attempts) > 1 else "."
+        if assumptions:
+            message += " Assumptions for the user to review: " + "; ".join(assumptions) + "."
+        if concerns:
+            message += " Concerns: " + " ".join(concerns)
+        message += " To run it, call transport_run_openmc with script_artifact_id."
+        return {"status": "success", "message": message, **details}
 
     async def _upload(
         self,
