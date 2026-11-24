@@ -100,3 +100,26 @@ down: validate-network
 logs: ##@ Tail agent logs (SERVICE=name for one service)
 logs: validate-network
 	$(COMPOSE) $(COMPOSE_FILES) logs -f $(SERVICE)
+
+##@
+##@ Evaluation
+##@
+
+AGENT_IMAGE := prometheus_transport_agent-prometheus-transport-agent
+NUCLEAR_DATA ?= $(or $(call read_dotenv,NUCLEAR_DATA_DIR),$(call read_dotenv,NUCLEAR_DATA_VOLUME),openmc_endfb-vii.1)
+
+.PHONY: eval eval-reference
+
+eval: ##@ Run evaluation tasks through the platform (TASKS="id ..." REPEAT=n)
+	uv run python evals/run_eval.py $(TASKS) $(if $(REPEAT),--repeat $(REPEAT),)
+
+eval-reference: ##@ Run a task's reference model in the agent image and print k-eff (TASK=id)
+	@test -n "$(TASK)" || { echo "Set TASK=<task id>"; exit 1; }
+	docker run --rm --user openmc -w /tmp \
+		-v "$(CURDIR)/evals/references":/ref:ro -v "$(NUCLEAR_DATA)":/nuclear_data:ro \
+		-e OPENMC_CROSS_SECTIONS=/nuclear_data/cross_sections.xml -e OMP_NUM_THREADS=4 \
+		--entrypoint sh $(AGENT_IMAGE) -c \
+		'/opt/openmc/bin/python /ref/$(TASK).py && /opt/openmc/bin/openmc -s 4 > openmc.log && \
+		 /opt/openmc/bin/python -c "import glob, openmc; \
+		 sp = openmc.StatePoint(sorted(glob.glob(\"statepoint.*.h5\"))[-1]); \
+		 print(f\"keff: {sp.keff.n:.6f}\nkeff_std: {sp.keff.s:.6f}\")"'

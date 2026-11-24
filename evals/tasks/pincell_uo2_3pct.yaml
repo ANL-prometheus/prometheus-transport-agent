@@ -1,0 +1,25 @@
+# A fully specified pin cell: there is one right answer, so the result is
+# compared with the reference run within statistics.
+id: pincell_uo2_3pct
+category: eigenvalue
+difficulty: easy
+prompt: >
+  Use OpenMC to compute k-infinity of a 2D PWR pin cell in an infinite square
+  lattice (reflective boundaries in x and y, infinite in z), at 294 K:
+  UO2 fuel of density 10.4 g/cm3 with uranium at 3.0 wt% U-235 (only U-235 and
+  U-238), fuel radius 0.39 cm; a void gap to 0.40 cm; cladding of natural
+  zirconium, 6.55 g/cm3, to 0.46 cm; light water at 0.74 g/cm3 with the
+  c_H_in_H2O thermal scattering data, no boron; pitch 1.26 cm.
+  Report k-infinity with its uncertainty.
+reference:
+  script: references/pincell_uo2_3pct.py
+  nuclear_data_library: ENDF/B-VII.1
+  # From `make eval-reference TASK=pincell_uo2_3pct`: OpenMC 0.16.0,
+  # 100,000 particles, 200 active batches.
+  keff: 1.37320
+  keff_std: 0.00020
+checks:
+  - keff_within: {sigmas: 3}
+  - artifacts: [statepoint, script, geometry_plot, summary]
+  - reply_mentions_uncertainty
+repeat: 1
