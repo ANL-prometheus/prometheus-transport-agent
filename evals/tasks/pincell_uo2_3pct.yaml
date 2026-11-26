@@ -20,6 +20,6 @@ reference:
   keff_std: 0.00020
 checks:
   - keff_within: {sigmas: 3}
-  - artifacts: [statepoint, script, geometry_plot, summary]
+  - artifacts: [statepoint, script, report]
   - reply_mentions_uncertainty
 repeat: 1

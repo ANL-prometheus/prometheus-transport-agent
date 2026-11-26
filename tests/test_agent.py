@@ -76,13 +76,20 @@ async def test_success_returns_keff_and_artifacts(agent, monkeypatch, tmp_path, 
     assert "ENDF/B-VII.1" in result["message"]
     assert result["statepoint_artifact_id"] == "art-1"
     assert result["script_artifact_id"] == "art-2"
-    assert result["summary_artifact_id"] == "summary-1"
-    statepoint, script = agent.uploads  # no plot without one from the runner
+    assert result["report_artifact_id"] == "art-3"
+    statepoint, script, report = agent.uploads  # no geometry plot: only on request
     assert "geometry_plot_artifact_id" not in result
     assert statepoint["mime_type"] == "application/octet-stream"  # x-hdf5 would open as a mesh
     assert statepoint["data"] == b"HDF"
     assert script["mime_type"] == "text/x-python"
     assert script["data"].decode() == PINCELL
+    assert report["mime_type"] == "text/markdown"  # rendered inline, unlike JSON dumps
+    text = report["data"].decode()
+    assert "**k-eff = 1.16054 ± 0.00056**" in text
+    # The hidden data line the evaluation reads k-eff back from.
+    data = json.loads(text.split("<!-- openmc-run ")[1].split(" -->")[0])
+    assert data["keff"] == 1.16054 and data["nuclear_data_library"] == "ENDF/B-VII.1"
+    agent.send_json_artifact.assert_not_awaited()
 
 
 SUCCESS_WITH_EXTRAS = """
@@ -95,12 +102,11 @@ SUCCESS_WITH_EXTRAS = """
     "keff_estimators": {"k-collision": {"mean": 1.001, "std_dev": 0.002}},
     "leakage_fraction": {"mean": 0.25, "std_dev": 0.001},
     "tallies": [{"id": 1, "name": "flux", "n_rows": 1,
-                 "rows": [{"score": "flux", "mean": 2.0, "std. dev.": 0.1}]}],
-    "geometry_plot": "geometry.png"}))
+                 "rows": [{"score": "flux", "mean": 2.0, "std. dev.": 0.1}]}]}))
 """
 
 
-async def test_success_includes_tallies_estimators_and_the_geometry_plot(
+async def test_success_includes_tallies_and_estimators_but_no_geometry_plot(
     agent, monkeypatch, tmp_path, context, event_queue
 ):
     monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, SUCCESS_WITH_EXTRAS))
@@ -113,23 +119,9 @@ async def test_success_includes_tallies_estimators_and_the_geometry_plot(
     assert result["tallies"][0]["rows"][0]["mean"] == 2.0
     assert "Leakage fraction 0.25000" in result["message"]
     assert "1 tally result(s)" in result["message"]
-    plot = agent.uploads[2]
-    assert plot["mime_type"] == "image/png" and plot["data"] == b"PNG"
-    assert result["geometry_plot_artifact_id"] == "art-3"
-
-
-async def test_a_failed_plot_is_reported_without_failing_the_run(
-    agent, monkeypatch, tmp_path, context, event_queue
-):
-    body = SUCCESS.replace('"runtime_s": 1.2}', '"runtime_s": 1.2, "plot_error": "ValueError: no"}')
-    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, body))
-
-    result = await agent._execute({"script": PINCELL}, context, event_queue)
-
-    assert result["status"] == "success", result
-    assert result["plot_error"] == "ValueError: no"
     assert "geometry_plot_artifact_id" not in result
-    assert len(agent.uploads) == 2  # statepoint and script only
+    names = [Path(u["file_path"]).name for u in agent.uploads]
+    assert names == ["statepoint.20.h5", "model.py", "run_report.md"]
 
 
 FIXED_SOURCE = """
@@ -522,6 +514,7 @@ SPEC = {
         {"name": "enrichment", "value": 3.0, "unit": "wt%", "source": "request"},
         {"name": "fuel density", "value": 10.4, "unit": "g/cm3", "source": "assumed",
          "reason": "typical UO2"},
+        {"name": "particles per batch", "value": 10000, "unit": "", "source": "setting"},
     ],
     "concerns": [],
 }
@@ -531,9 +524,10 @@ SPEC = {
 VALIDATE = """
 assert sys.argv[2:] == ["--validate"]
 script = (work / "model.py").read_text()
-for basis in ("xy", "xz"):
-    (work / f"geometry_{basis}.png").write_bytes(b"PNG")
 overlap = "OVERLAP" in script
+plots = [f"geometry_{basis}.png" for basis in ("xy", "xz")] if overlap else []
+for name in plots:  # only a model with overlaps gets plots, as evidence
+    (work / name).write_bytes(b"PNG")
 (work / "result.json").write_text(json.dumps({
     "status": "success",
     "checks": [{"name": "nuclear data", "passed": True, "detail": "ok"},
@@ -545,7 +539,7 @@ overlap = "OVERLAP" in script
         {"name": "Water", "density_g_cm3": 0.74, "elements": ["H", "O"],
          "s_alpha_beta": ["c_H_in_H2O"]}],
     "settings": {"run_mode": "eigenvalue"},
-    "plots": ["geometry_xy.png", "geometry_xz.png"]}))
+    "plots": plots}))
 """
 
 
@@ -574,7 +568,7 @@ async def build(agent, context, event_queue, **params):
     )
 
 
-async def test_build_returns_a_validated_model_with_its_assumptions(
+async def test_build_returns_a_checked_model_with_its_assumptions(
     agent, llm, monkeypatch, tmp_path, context, event_queue
 ):
     monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
@@ -589,15 +583,21 @@ async def test_build_returns_a_validated_model_with_its_assumptions(
     assert "script_artifact_id" in result["message"]
     assert [r["flavor"] for r in llm.requests] == ["medium", "large"]
     assert '"enrichment": "3 wt%"' in llm.requests[0]["messages"][1]["content"]
-    script, *plots = agent.uploads
+    script, report = agent.uploads  # no geometry plots for a good model, no JSON dumps
     assert script["mime_type"] == "text/x-python"
     assert script["data"].decode() == "# GOOD\nmodel.export_to_model_xml()\n"
-    assert [p["mime_type"] for p in plots] == ["image/png", "image/png"]
-    spec_call, validation_call = agent.send_json_artifact.await_args_list
-    assert spec_call.kwargs["name"] == "openmc_model_spec"
-    assert spec_call.args[2]["build"]["llm_usage"] == {"total_tokens": 200}
-    assert validation_call.kwargs["name"] == "openmc_validation"
-    assert validation_call.args[2]["valid"] is True
+    assert "geometry_plot_artifact_ids" not in result
+    assert report["mime_type"] == "text/markdown"
+    text = report["data"].decode()
+    assert "## From your request" in text and "| enrichment | 3 wt% |" in text
+    assert "## Key assumptions (representative values, not from a cited benchmark)" in text and "| fuel density | 10.4 g/cm3 | typical UO2 |" in text
+    assert "**All 4 automated checks passed.**" in text and "Built with 200 LLM tokens" in text
+    # Settings and derived values come last, compactly, and are not "assumptions".
+    assert text.index("## Checks") < text.index("## Derived values and settings")
+    assert "particles per batch 10000." in text
+    assert result["assumptions"] == ["fuel density = 10.4 g/cm3 (typical UO2)"]
+    assert result["llm_tokens"] == 200
+    agent.send_json_artifact.assert_not_awaited()
 
 
 async def test_build_repairs_a_failed_check(agent, llm, monkeypatch, tmp_path, context, event_queue):
@@ -623,7 +623,8 @@ async def test_build_never_reports_a_failing_model_as_valid(
     assert result["status"] == "error"
     assert result["valid"] is False and result["attempts"] == agent_module.MAX_BUILD_ATTEMPTS
     assert "NOT valid" in result["error"] and "overlaps" in result["error"]
-    assert "did NOT pass validation" in agent.uploads[0]["description"]  # kept for inspection
+    assert "did NOT pass its checks" in agent.uploads[0]["description"]  # kept for inspection
+    assert len(result["geometry_plot_artifact_ids"]) == 2  # overlaps in red, as evidence
 
 
 async def test_build_catches_a_model_that_differs_from_its_spec(
@@ -680,4 +681,54 @@ async def test_run_skill_runs_a_script_artifact(agent, monkeypatch, tmp_path, co
     )
 
     assert result["status"] == "success", result
-    assert agent.uploads[1]["data"].decode() == PINCELL
+    assert result["script_artifact_id"] == "art-5"  # the same script, not a second copy
+    assert [Path(u["file_path"]).name for u in agent.uploads] == ["statepoint.20.h5", "run_report.md"]
+
+
+async def test_run_overrides_particles_and_batches_without_changing_the_script(
+    agent, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, SUCCESS))
+    seen = {}
+    real_make_workdir = agent_module.make_workdir
+
+    def spy(files, copies=None):
+        seen.update(files)
+        return real_make_workdir(files, copies)
+
+    monkeypatch.setattr(agent_module, "make_workdir", spy)
+
+    result = await agent._execute(
+        {"script": PINCELL, "particles": 50000, "batches": "100", "inactive": 20}, context, event_queue
+    )
+
+    assert result["status"] == "success", result
+    assert json.loads(seen["run_options.json"]) == {"particles": 50000, "batches": 100, "inactive": 20}
+    assert seen["model.py"] == PINCELL
+
+
+@pytest.mark.parametrize("params", [{"particles": 0}, {"batches": 1.5}, {"batches": 10, "inactive": 10}])
+async def test_bad_run_overrides_are_refused(agent, params, context, event_queue):
+    result = await agent._execute({"script": PINCELL, **params}, context, event_queue)
+
+    assert result["status"] == "error"
+
+
+def test_run_report_notes_overrides_and_shows_leakage_in_percent():
+    report = agent_module.run_report({
+        "keff": 0.86341, "keff_std": 0.00049, "particles": 50000, "batches": 100, "inactive": 20,
+        "leakage_fraction": {"mean": 0.02352, "std_dev": 0.00007},
+        "script_settings": {"particles": 10000, "batches": 100},
+    })
+
+    # Rerunning model.py alone would not reproduce this run: the report says so.
+    assert "50,000 particles/batch (the script sets 10,000)" in report
+    assert "batches (the script sets" not in report  # unchanged settings aren't listed
+    assert "| Leakage | 2.352 % ± 0.007 |" in report
+    assert "| Particle histories | 5,000,000 (4,000,000 active) |" in report
+
+
+def test_report_values_read_naturally():
+    positions = [[2, 5], [2, 8], [2, 11], [3, 3]]
+    assert agent_module._value(positions) == "4 positions: (2, 5), (2, 8), (2, 11), …"
+    assert agent_module._value([0.0, 0.625]) == "0, 0.625"

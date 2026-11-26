@@ -32,6 +32,24 @@ RUN micromamba create -y -p /opt/openmc -c conda-forge \
     && micromamba clean -a -y \
     && /opt/openmc/bin/python -c "import openmc; print('OpenMC', openmc.__version__)"
 
+# cmocean's colormaps for the flux plots. A layer of its own, so adding plotting
+# packages doesn't reinstall OpenMC.
+RUN micromamba install -y -p /opt/openmc -c conda-forge cmocean \
+    && micromamba clean -a -y
+
+# Fira Sans for the plots (SIL Open Font License), from Google's fonts repository
+# at a pinned commit; ADD checks each file's SHA-256.
+ARG FONTS_URL=https://raw.githubusercontent.com/google/fonts/3f24ccf123f3c50f72b96d3e15704fe629d2df5d/ofl/firasans
+ADD --checksum=sha256:c29556a2719bf613ef3d5e070e40d903a8965d9c081beca1375dc1e6e0f93c23 \
+    ${FONTS_URL}/FiraSans-Regular.ttf /opt/fonts/
+ADD --checksum=sha256:a4d8e149ecdd4874a0726eb0af894488b3b31c423d6b0017c8f415ed1b795b45 \
+    ${FONTS_URL}/FiraSans-Bold.ttf /opt/fonts/
+ADD --checksum=sha256:a4204f9a8029c1c55daa5385ac95936f74abea3e232770f1fb2862a19d1dfa13 \
+    ${FONTS_URL}/FiraSans-Italic.ttf /opt/fonts/
+ADD --checksum=sha256:8f24842e9174beda18a556c2ae7d54f5dc444340c19a3a9ef77e23bca366adbd \
+    ${FONTS_URL}/OFL.txt /opt/fonts/
+RUN chmod a+r /opt/fonts/*
+
 # Model scripts run as this unprivileged user (see agent.py).
 RUN useradd --system --create-home --shell /usr/sbin/nologin openmc
 

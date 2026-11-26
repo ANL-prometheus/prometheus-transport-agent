@@ -88,12 +88,10 @@ class Platform:
             reply = done.get("response") or {"status": "error", "message": done.get("message")}
         return reply
 
-    async def artifact_json(self, artifact: dict) -> dict:
-        if artifact.get("json_body") is not None:
-            return artifact["json_body"]
+    async def artifact_text(self, artifact: dict) -> str:
         r = await self.http.get(f"/api/artifacts/{artifact['artifact_id']}/content")
         r.raise_for_status()
-        return r.json()
+        return r.text
 
     async def close(self) -> None:
         if self._events:
@@ -109,7 +107,7 @@ class Run:
         self.replies = replies
         self.reply = replies[-1]
         self.seconds = seconds
-        self.summary = summary  # the agent's openmc_run_summary of its last run
+        self.summary = summary  # the numbers from the agent's last run report
         self.artifacts = [a for r in replies for a in r.get("artifacts") or []]
 
     @property
@@ -125,8 +123,8 @@ class Run:
         kinds = set()
         for a in self.artifacts:
             name, mime = a.get("name") or "", a.get("mime_type") or ""
-            if name == "openmc_run_summary":
-                kinds.add("summary")
+            if name == "run_report.md":
+                kinds.add("report")
             elif name.startswith("statepoint") and name.endswith(".h5"):
                 kinds.add("statepoint")
             elif mime == "text/x-python" or name.endswith(".py"):
@@ -152,10 +150,16 @@ async def run_task(platform: Platform, task: dict) -> Run:
     seconds = time.monotonic() - start
 
     run = Run(replies, seconds, None)
-    summaries = [a for a in run.artifacts if a.get("name") == "openmc_run_summary"]
-    if summaries:
-        run.summary = await platform.artifact_json(summaries[-1])
+    reports = [a for a in run.artifacts if a.get("name") == "run_report.md"]
+    if reports:
+        run.summary = run_data(await platform.artifact_text(reports[-1]))
     return run
+
+
+def run_data(report: str) -> dict | None:
+    """The run's numbers from the JSON comment at the end of the agent's run report."""
+    match = re.search(r"<!-- openmc-run (\{.*\}) -->", report)
+    return json.loads(match.group(1)) if match else None
 
 
 # --- Checks: each returns (passed, detail) ----------------------------------------
@@ -166,7 +170,7 @@ def check_keff_within(run: Run, task: dict, sigmas: float = 3) -> tuple[bool, st
     if ref.get("keff") is None:
         return False, "no reference k-eff in the task file"
     if not run.summary or run.summary.get("keff") is None:
-        return False, "no k-eff in the agent's run summary"
+        return False, "no k-eff in the agent's run report"
     k, s = run.summary["keff"], run.summary.get("keff_std") or 0.0
     diff = k - ref["keff"]
     combined = math.hypot(s, ref["keff_std"])

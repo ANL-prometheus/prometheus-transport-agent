@@ -23,30 +23,32 @@ Orchestrator (LLM) ── writes an OpenMC Python script ──► skill transpo
   │
   ▼
 Reply: "k-eff = 1.16054 ± 0.00056 (...)", plus artifacts stored in DeepLynx:
-the statepoint (download), the script that ran, a geometry plot, and a JSON summary
+the statepoint (download), the script that ran, and a run report (Markdown)
 ```
 
-- **One skill, `transport_run_openmc`**. Its only input is `script`: a complete
-  OpenMC Python script that builds the model and ends with
-  `model.export_to_model_xml()`. The card's `usage_notes` tell the orchestrator how
+- **`transport_run_openmc`** runs a `script` (or a `script_artifact_id`): a
+  complete OpenMC Python script that builds the model and ends with
+  `model.export_to_model_xml()`. Optional `particles`, `batches` and `inactive`
+  override the script's settings. The card's `usage_notes` tell the orchestrator how
   to write it.
-- **`transport_build_model`** turns a description of the design into a validated
+- **`transport_build_model`** turns a description of the design into a checked
   model (see "Building models" below). The orchestrator then runs it with
   `transport_run_openmc` and the model's `script_artifact_id`.
 - **A second skill, `transport_plot_geometry`**, plots an x-y, x-z or y-z slice of a
   model (optionally zoomed or moved) from a script or a previous run's script
   artifact. It builds the model without running transport.
 - **A third skill, `transport_plot_results`**, plots one tally from a previous run's
-  statepoint: an energy spectrum, a mesh map, or a bar chart over cells.
+  statepoint: an energy spectrum, a mesh map (cmocean's balance colormap), or a bar
+  chart over cells. Given the run's script too, mesh maps show the model's material
+  boundaries.
 - **The agent runs OpenMC itself.** If the script calls `model.run()` or
   `openmc.run()`, the model is exported and the script stops there; code after the
   call does not run.
 - **What comes back:** k-eff ± σ, the three k-eff estimators (collision,
   absorption, track-length), the leakage fraction, and every tally in the model.
   Tallies of up to 50 rows include their values; larger ones (e.g. mesh tallies)
-  are listed by size and stay in the statepoint. A PNG of the geometry, an x-y
-  slice through the centre coloured by material, lets the user check the model the
-  orchestrator wrote. A failed plot is reported but never fails the run.
+  are listed by size and stay in the statepoint. Geometry plots are drawn only
+  when asked for (`transport_plot_geometry`).
 - **Fixed-source runs** (neutron or photon) work the same way; their results are
   the tallies and the leakage fraction, with no k-eff.
 - **Errors go back to the orchestrator** with the traceback and the end of OpenMC's
@@ -63,14 +65,18 @@ the statepoint (download), the script that ran, a geometry plot, and a JSON summ
    `prompts/openmc_model_guide.md` and the reviewed scripts in `examples/`.
 3. **Validate** (`runner.py --validate`, no LLM): the nuclear data has every
    nuclide, every material has a density, the run settings are sane, no overlaps
-   in the x-y and x-z plots, and a short geometry-debug run finds no overlaps or
+   in the central x-y and x-z slices, and a short geometry-debug run finds no overlaps or
    lost particles. The model's materials must also match the spec.
 4. **Repair:** failed checks go back to step 2, up to 3 scripts in all. A model
    that still fails is returned as an error saying it is not valid, never as a
    valid model.
 
-Artifacts: the script, the spec (`openmc_model_spec`, with token usage), the checks
-(`openmc_validation`) and the x-y and x-z plots. A build costs 2–5 LLM calls.
+Artifacts: the script and a model report (`model_report.md`: requirements,
+assumptions with reasons, concerns, checks, token use), plus, only for a model with
+overlaps, x-y and x-z plots with the overlaps in red. A build costs 2–5 LLM calls.
+The model isn't run until the user asks; `transport_run_openmc` takes its
+`script_artifact_id`, optionally with `particles`, `batches` and `inactive` to
+change the run size without rebuilding.
 
 ### Isolation
 

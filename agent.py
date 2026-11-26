@@ -80,7 +80,9 @@ VALIDATE_TIMEOUT_S = 180.0
 SPEC_FLAVOR = "medium"  # LLM flavors, mapped to models by LLM_CONFIG_PROFILE
 SCRIPT_FLAVOR = "large"
 DENSITY_TOLERANCE = 0.01  # relative; spec vs model
-PARAMETER_SOURCES = ("request", "document", "assumed")
+# Where a spec parameter comes from. Only "assumed" values need a reason; "derived"
+# values are computed from others, "setting" ones configure the run or tallies.
+PARAMETER_SOURCES = ("request", "document", "assumed", "derived", "setting")
 
 
 def _env_number(name: str, default: float) -> float:
@@ -250,6 +252,29 @@ def make_workdir(
     return root, workdir
 
 
+RUN_SETTINGS = ("particles", "batches", "inactive")
+
+
+def run_options(params: dict[str, Any]) -> tuple[dict[str, int], str | None]:
+    """particles / batches / inactive overrides from the skill parameters, or an error
+    message. They let a model be rerun at another size without changing its script."""
+    options: dict[str, int] = {}
+    for key in RUN_SETTINGS:
+        value = params.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return {}, f"{key} must be a whole number"
+        if number != float(value) or number < (0 if key == "inactive" else 1):
+            return {}, f"{key} must be a whole number of at least {0 if key == 'inactive' else 1}"
+        options[key] = number
+    if "batches" in options and options.get("inactive", 0) >= options["batches"]:
+        return {}, "batches must be larger than inactive"
+    return options, None
+
+
 def plot_options(params: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
     """The plot options from the skill parameters, or an error message."""
     options: dict[str, Any] = {}
@@ -409,6 +434,137 @@ def assumption_lines(spec: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _value(value: Any) -> str:
+    """A parameter value for the report; long lists are shortened."""
+    if isinstance(value, list):
+        if value and all(isinstance(v, list) for v in value):  # e.g. lattice positions
+            shown = ", ".join(f"({_value(v)})" for v in value[:3])
+            return f"{len(value)} positions: {shown}" + (", …" if len(value) > 3 else "")
+        if len(value) > 6:
+            return f"{len(value)} values, {_value(value[0])} to {_value(value[-1])}"
+        return ", ".join(_value(v) for v in value)
+    if isinstance(value, float):
+        return f"{value:g}"
+    return str(value)
+
+
+def _cell(text: Any) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def _with_unit(p: dict[str, Any]) -> str:
+    value = _value(p.get("value"))
+    return f"{value} {p['unit']}" if p.get("unit") else value
+
+
+def model_report(
+    spec: dict[str, Any], checks: list[dict[str, Any]], valid: bool, attempts: int, usage: dict
+) -> str:
+    """The build as a Markdown page for the user, most important first: what came from
+    the request, the key assumptions with their reasons, concerns and checks; derived
+    values and settings last, compactly. The GUI renders text/markdown inline."""
+    params = spec.get("parameters") or []
+    passed = sum(c["passed"] for c in checks)
+    status = (
+        f"All {len(checks)} automated checks passed" if valid
+        else f"{len(checks) - passed} of {len(checks)} automated checks FAILED: the model is not valid"
+    )
+    if attempts > 1:
+        status += f" (after {attempts} attempts)"
+    lines = [f"# {spec['title']}", "", spec.get("summary", ""), "", f"**{status}.**"]
+
+    requested = [p for p in params if p.get("source") in ("request", "document")]
+    if requested:
+        lines += ["", "## From your request", "", "| Parameter | Value |", "|---|---|"]
+        lines += [f"| {_cell(p.get('name', ''))} | {_cell(_with_unit(p))} |" for p in requested]
+    assumed = [p for p in params if p.get("source") == "assumed"]
+    if assumed:
+        # No reference library yet: every assumed value is representative, uncited.
+        lines += ["", "## Key assumptions (representative values, not from a cited benchmark)", "",
+                  "| Parameter | Value | Reason |", "|---|---|---|"]
+        lines += [
+            f"| {_cell(p.get('name', ''))} | {_cell(_with_unit(p))} | {_cell(p.get('reason', ''))} |"
+            for p in assumed
+        ]
+    concerns = [c for c in spec.get("concerns") or [] if c]
+    if concerns:
+        lines += ["", "## Concerns", ""] + [f"- {c}" for c in concerns]
+    lines += ["", "## Checks", ""]
+    lines += [f"- {'✓' if c['passed'] else '✗'} **{c['name']}**: {c['detail']}" for c in checks]
+    rest = [p for p in params if p.get("source") in ("derived", "setting")]
+    if rest:
+        lines += ["", "## Derived values and settings", ""]
+        lines.append("; ".join(f"{_cell(p.get('name', ''))} {_cell(_with_unit(p))}" for p in rest) + ".")
+    tokens = usage.get("total_tokens")
+    if tokens:
+        lines += ["", f"<sub>Built with {tokens:,} LLM tokens.</sub>"]
+    return "\n".join(lines) + "\n"
+
+
+RUN_DATA_MARK = "openmc-run"  # the run report's hidden JSON line, for tools (evals)
+
+
+def _overrides(summary: dict[str, Any]) -> str:
+    """e.g. '50,000 particles/batch (the script sets 10,000)'; '' if none."""
+    names = {"particles": "particles/batch", "batches": "batches", "inactive": "inactive batches"}
+    parts = []
+    for key, original in (summary.get("script_settings") or {}).items():
+        if summary.get(key) is not None and summary[key] != original:
+            parts.append(f"{summary[key]:,} {names[key]} (the script sets {original:,})")
+    return ", ".join(parts)
+
+
+def run_report(summary: dict[str, Any]) -> str:
+    """The run as a Markdown page for the user. It ends with the summary as JSON in an
+    HTML comment (invisible when rendered), so tools can read the numbers back."""
+    lines = ["# OpenMC run", ""]
+    if summary.get("keff") is not None:
+        lines.append(f"**k-eff = {summary['keff']:.5f} ± {_fmt(summary.get('keff_std'))}**")
+    else:
+        lines.append(f"**{summary.get('run_mode', 'OpenMC')} run**")
+    particles, batches = summary.get("particles"), summary.get("batches")
+    histories = None
+    if particles and batches:
+        histories = f"{particles * batches:,}"
+        if summary.get("inactive"):
+            histories += f" ({particles * (batches - summary['inactive']):,} active)"
+    rows = [
+        ("Particles per batch", f"{particles:,}" if particles else None),
+        ("Batches", batches),
+        ("Inactive batches", summary.get("inactive")),
+        ("Particle histories", histories),
+        ("Nuclear data", summary.get("nuclear_data_library")),
+        ("OpenMC", summary.get("openmc_version")),
+        ("Run time", f"{summary['runtime_s']:.0f} s" if summary.get("runtime_s") else None),
+    ]
+    leakage = summary.get("leakage_fraction") or {}
+    if leakage.get("mean"):
+        std = leakage.get("std_dev")
+        rows.append(("Leakage", f"{100 * leakage['mean']:.3f} % ± {100 * std:.3f}" if std is not None
+                     else f"{100 * leakage['mean']:.3f} %"))
+    for name, est in (summary.get("keff_estimators") or {}).items():
+        if est.get("mean") is not None:
+            rows.append((name, f"{est['mean']:.5f} ± {_fmt(est.get('std_dev'))}"))
+    overridden = _overrides(summary)
+    if overridden:
+        lines += ["", f"Run size set by this request, not the script: {overridden}. Running "
+                  "`model.py` alone uses the script's own settings."]
+    lines += ["", "| | |", "|---|---|"]
+    lines += [f"| {name} | {_cell(value)} |" for name, value in rows if value is not None]
+    tallies = summary.get("tallies") or []
+    if tallies:
+        lines += ["", "## Tallies", "", "| Tally | Scores | Filters |", "|---|---|---|"]
+        for t in tallies:
+            lines.append(
+                f"| {_cell(t.get('name') or t.get('id'))} | {_cell(', '.join(t.get('scores') or []))}"
+                f" | {_cell(', '.join(t.get('filters') or []) or 'none')} |"
+            )
+        lines += ["", "_Tally values are in the statepoint; ask for a plot to see them._"]
+    data = {k: v for k, v in summary.items() if k != "tallies"}
+    lines += ["", f"<!-- {RUN_DATA_MARK} {json.dumps(data)} -->"]
+    return "\n".join(lines) + "\n"
+
+
 def read_text(path: Path) -> str:
     return path.read_text() if path.is_file() else ""
 
@@ -492,6 +648,11 @@ class PrometheusTransportAgent(PrometheusAgent):
         script, problem = await self._script_from(params, context)
         if problem:
             return {"status": "error", "error": problem}
+        options, problem = run_options(params)
+        if problem:
+            return {"status": "error", "error": problem}
+        # A model from an artifact keeps that artifact: no second copy of the script.
+        script_artifact_id = str(params["script_artifact_id"]) if params.get("script_artifact_id") else None
 
         go_background = self._backgrounder(context, event_queue)
 
@@ -500,7 +661,9 @@ class PrometheusTransportAgent(PrometheusAgent):
 
         try:
             async with self.run_queue.slot(self._user(), on_wait):
-                return await self._run(script, context, event_queue, go_background)
+                return await self._run(
+                    script, context, event_queue, go_background, options, script_artifact_id
+                )
         except RunRefused as exc:
             return {"status": "error", "error": str(exc), "retryable": True}
 
@@ -553,8 +716,13 @@ class PrometheusTransportAgent(PrometheusAgent):
         context: RequestContext,
         event_queue: EventQueue,
         go_background: Callable[[str], Awaitable[None]],
+        options: dict[str, int] | None = None,
+        script_artifact_id: str | None = None,
     ) -> dict[str, Any]:
-        root, workdir = make_workdir({"model.py": script})
+        files = {"model.py": script}
+        if options:
+            files["run_options.json"] = json.dumps(options)
+        root, workdir = make_workdir(files)
         try:
             await self.send_status_update(
                 context=context, event_queue=event_queue, message="Running OpenMC…"
@@ -571,7 +739,9 @@ class PrometheusTransportAgent(PrometheusAgent):
                 with suppress(asyncio.CancelledError):
                     await task
                 raise
-            return await self._report(run, workdir, script, context, event_queue)
+            return await self._report(
+                run, workdir, script, context, event_queue, script_artifact_id
+            )
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
@@ -658,10 +828,15 @@ class PrometheusTransportAgent(PrometheusAgent):
             for key in ("tally", "score", "nuclide", "log_x", "log_y", "per_lethargy")
             if params.get(key) not in (None, "")
         }
+        files = {"plot_options.json": json.dumps(options)}
+        if params.get("script_artifact_id") or params.get("script"):
+            # The model, to outline the geometry on mesh maps and name the bars.
+            script, problem = await self._script_from(params, context)
+            if problem:
+                return {"status": "error", "error": problem}
+            files["model.py"] = script
 
-        root, workdir = make_workdir(
-            {"plot_options.json": json.dumps(options)}, {"statepoint.h5": statepoint}
-        )
+        root, workdir = make_workdir(files, {"statepoint.h5": statepoint})
         try:
             result, error = await self._run_plotter(
                 workdir, root, "--plot-results", "Plotting the tally…", context, event_queue
@@ -678,9 +853,14 @@ class PrometheusTransportAgent(PrometheusAgent):
                 description=f"OpenMC {name}: {result['plot_type']}",
                 mime_type="image/png",
             )
+            message = f"Plotted {name} as a {result['plot_type']} of {', '.join(result['series'])}."
+            if result.get("geometry_outlined"):
+                message += " The model's material boundaries are drawn on the map."
+            if result.get("geometry_error"):
+                message += f" The geometry could not be drawn: {result['geometry_error']}"
             return {
                 "status": "success",
-                "message": f"Plotted {name} as a {result['plot_type']} of {', '.join(result['series'])}.",
+                "message": message,
                 **{k: result[k] for k in ("tally", "tally_name", "plot_type", "series")},
                 "plot_artifact_id": ref.artifact_id,
             }
@@ -694,8 +874,10 @@ class PrometheusTransportAgent(PrometheusAgent):
         script: str,
         context: RequestContext,
         event_queue: EventQueue,
+        script_artifact_id: str | None = None,
     ) -> dict[str, Any]:
-        """Turn the runner's outcome into the skill result, uploading artifacts on success."""
+        """Turn the runner's outcome into the skill result, uploading artifacts on success.
+        A script that came from an artifact isn't uploaded again."""
         output = {"stdout_tail": run["stdout_tail"], "stderr_tail": run["stderr_tail"]}
         if run["outcome"] == "timed_out":
             return {
@@ -716,6 +898,8 @@ class PrometheusTransportAgent(PrometheusAgent):
             }
         if result.get("stage") == "budget":
             return {"status": "error", "error": f"Run too large: {result.get('error')}"}
+        if result.get("stage") == "settings":
+            return {"status": "error", "error": f"Invalid run settings: {result.get('error')}"}
         if result.get("status") != "success":
             return {
                 "status": "error",
@@ -732,25 +916,16 @@ class PrometheusTransportAgent(PrometheusAgent):
             description="OpenMC statepoint (HDF5)",
             mime_type="application/octet-stream",
         )
-        script_path = workdir / "model.py"
-        script_path.write_text(script)  # the script may have been edited in place
-        script_ref = await self._upload(
-            context,
-            event_queue,
-            path=script_path,
-            description="The OpenMC model script that was run",
-            mime_type="text/x-python",
-        )
-        plot_ref = None
-        plot_path = workdir / result["geometry_plot"] if result.get("geometry_plot") else None
-        if plot_path and plot_path.is_file():
-            plot_ref = await self._upload(
+        if not script_artifact_id:
+            script_path = workdir / "model.py"
+            script_path.write_text(script)  # the script may have been edited in place
+            script_artifact_id = (await self._upload(
                 context,
                 event_queue,
-                path=plot_path,
-                description="Geometry: x-y slice through the centre, coloured by material",
-                mime_type="image/png",
-            )
+                path=script_path,
+                description="The OpenMC model script that was run",
+                mime_type="text/x-python",
+            )).artifact_id
 
         summary = {
             key: result.get(key)
@@ -767,17 +942,16 @@ class PrometheusTransportAgent(PrometheusAgent):
                 "leakage_fraction",
                 "tallies",
                 "tallies_omitted",
+                "script_settings",
             )
             if key in result
         }
         summary["nuclear_data_library"] = library
-        summary_id = await self.send_json_artifact(
-            context,
-            event_queue,
-            summary,
-            name="openmc_run_summary",
-            description="OpenMC run summary",
-            catalog_artifact=True,
+        report_path = workdir / "run_report.md"
+        report_path.write_text(run_report(summary))
+        report_ref = await self._upload(
+            context, event_queue, path=report_path, mime_type="text/markdown",
+            description="OpenMC run report: k-eff, settings, tallies",
         )
 
         if result.get("keff") is not None:
@@ -791,6 +965,9 @@ class PrometheusTransportAgent(PrometheusAgent):
             f" ({batches}, {result['particles']} particles/batch, "
             f"{library or 'default'} data)."
         )
+        overridden = _overrides(summary)
+        if overridden:
+            message += f" Run size set by this request: {overridden}."
         leakage = result.get("leakage_fraction")
         if leakage and (leakage.get("mean") or 0) > 0:
             message += f" Leakage fraction {leakage['mean']:.5f} ± {_fmt(leakage.get('std_dev'))}."
@@ -801,13 +978,9 @@ class PrometheusTransportAgent(PrometheusAgent):
             "message": message,
             **summary,
             "statepoint_artifact_id": statepoint_ref.artifact_id,
-            "script_artifact_id": script_ref.artifact_id,
-            "summary_artifact_id": summary_id,
+            "script_artifact_id": script_artifact_id,
+            "report_artifact_id": report_ref.artifact_id,
         }
-        if plot_ref is not None:
-            reply["geometry_plot_artifact_id"] = plot_ref.artifact_id
-        elif result.get("plot_error"):
-            reply["plot_error"] = result["plot_error"]
         return reply
 
     # --- transport_build_model ------------------------------------------------------
@@ -815,7 +988,7 @@ class PrometheusTransportAgent(PrometheusAgent):
     async def _build(
         self, params: dict[str, Any], context: RequestContext, event_queue: EventQueue
     ) -> dict[str, Any]:
-        """transport_build_model: design intent -> spec -> script -> validated model."""
+        """transport_build_model: design intent -> spec -> script -> checked model."""
         intent = params.get("design_intent")
         if not isinstance(intent, str) or not intent.strip():
             return {"status": "error", "error": "design_intent is required: the user's description of the model"}
@@ -1023,7 +1196,15 @@ class PrometheusTransportAgent(PrometheusAgent):
             script_ref = await self._upload(
                 context, event_queue, path=script_path, mime_type="text/x-python",
                 description=f"OpenMC model script: {spec['title']}"
-                + ("" if valid else " (did NOT pass validation)"),
+                + ("" if valid else " (did NOT pass its checks)"),
+            )
+            report_path = out / "model_report.md"
+            report_path.write_text(model_report(
+                spec, validation.get("checks") or [], valid, len(attempts), dict(usage)
+            ))
+            report_ref = await self._upload(
+                context, event_queue, path=report_path, mime_type="text/markdown",
+                description=f"Model report: {spec['title']}: requirements, assumptions, checks",
             )
             plot_ids = []
             for name in validation.get("plots") or []:
@@ -1039,27 +1220,15 @@ class PrometheusTransportAgent(PrometheusAgent):
         finally:
             shutil.rmtree(out, ignore_errors=True)
 
-        build = {"valid": valid, "attempts": attempts, "llm_usage": dict(usage)}
-        spec_id = await self.send_json_artifact(
-            context, event_queue, {**spec, "build": build}, name="openmc_model_spec",
-            description=f"Model specification and assumptions: {spec['title']}",
-            catalog_artifact=True,
-        )
-        validation_id = await self.send_json_artifact(
-            context, event_queue,
-            {"valid": valid, **{k: validation.get(k) for k in ("checks", "materials", "settings")}},
-            name="openmc_validation", description=f"Validation checks: {spec['title']}",
-            catalog_artifact=True,
-        )
 
         assumptions = assumption_lines(spec)
         concerns = [c for c in spec.get("concerns") or [] if c]
         ids = {
             "script_artifact_id": script_ref.artifact_id,
-            "spec_artifact_id": spec_id,
-            "validation_artifact_id": validation_id,
-            "geometry_plot_artifact_ids": plot_ids,
+            "report_artifact_id": report_ref.artifact_id,
         }
+        if plot_ids:  # only for a model with overlaps: the evidence, overlaps in red
+            ids["geometry_plot_artifact_ids"] = plot_ids
         details = {
             "valid": valid,
             "title": spec["title"],
@@ -1068,6 +1237,7 @@ class PrometheusTransportAgent(PrometheusAgent):
             "concerns": concerns,
             "checks": [{"name": c["name"], "passed": c["passed"]} for c in validation.get("checks") or []],
             "attempts": len(attempts),
+            "llm_tokens": usage.get("total_tokens"),
             **ids,
         }
         if not valid:
@@ -1075,20 +1245,27 @@ class PrometheusTransportAgent(PrometheusAgent):
             return {
                 "status": "error",
                 "error": (
-                    f'The model "{spec["title"]}" did not pass validation after {len(attempts)} '
+                    f'The model "{spec["title"]}" did not pass its automated checks after {len(attempts)} '
                     f"attempt(s), so it is NOT valid: {reasons} Don't run it as is: tell the user "
                     "what failed and ask how to proceed (e.g. a clearer or simpler request)."
                 ),
                 **details,
             }
         n = len(validation["checks"])
-        message = f'Built "{spec["title"]}": {spec["summary"]} All {n} validation checks passed'
+        message = f'Built "{spec["title"]}": {spec["summary"]} All {n} automated checks passed'
         message += f" (after {len(attempts)} attempts)." if len(attempts) > 1 else "."
         if assumptions:
             message += " Assumptions for the user to review: " + "; ".join(assumptions) + "."
         if concerns:
             message += " Concerns: " + " ".join(concerns)
-        message += " To run it, call transport_run_openmc with script_artifact_id."
+        message += (
+            " Show the user the assumptions (they are also in the model report)."
+            " To show the model, call transport_plot_geometry with script_artifact_id."
+            " Run it only when the user asks: then call transport_run_openmc with"
+            " script_artifact_id (and particles/batches if the user gave them)."
+            " The build is complete: report it to the user. Do not run or plot it until"
+            " the user asks."
+        )
         return {"status": "success", "message": message, **details}
 
     async def _upload(

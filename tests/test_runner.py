@@ -159,7 +159,7 @@ def test_model_run_over_budget_is_refused_before_running(tmp_path, monkeypatch):
 
 @pytest.mark.integration
 @pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
-def test_results_include_estimators_tallies_and_a_geometry_plot(tmp_path):
+def test_results_include_estimators_and_tallies(tmp_path):
     script = (
         "import openmc, openmc.examples\n"
         "model = openmc.examples.pwr_pin_cell()\n"
@@ -186,9 +186,7 @@ def test_results_include_estimators_tallies_and_a_geometry_plot(tmp_path):
     assert {row["score"] for row in spectrum["rows"]} == {"flux", "fission"}
     assert all(row["mean"] > 0 for row in spectrum["rows"])
     assert flux_map["n_rows"] == 400 and "rows" not in flux_map  # too big to list
-    assert result["geometry_plot"] == "geometry.png"
-    assert (tmp_path / "geometry.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
-    assert "plot_error" not in result
+    assert not list(tmp_path.glob("*.png"))  # geometry is plotted only on request
 
 
 @pytest.mark.integration
@@ -226,7 +224,6 @@ def test_fixed_source_photon_run_reports_tallies(tmp_path):
     (tally,) = result["tallies"]
     assert {row["score"] for row in tally["rows"]} == {"flux", "heating"}
     assert all(row["mean"] > 0 for row in tally["rows"])
-    assert (tmp_path / "geometry.png").is_file()
     assert "NaN" not in (tmp_path / "result.json").read_text()
 
 
@@ -251,7 +248,7 @@ def test_plot_only_draws_an_xz_slice_without_running(tmp_path):
     assert result["basis"] == "xz" and result["color_by"] == "cell"
     # The pin cell is unbounded in z: the slice is square, as wide as the pitch.
     assert result["width"] == pytest.approx([1.26, 1.26])
-    assert (tmp_path / "geometry.png").read_bytes()[:4] == b"\x89PNG"
+    assert (tmp_path / "geometry_xz.png").read_bytes()[:4] == b"\x89PNG"
     assert not list(tmp_path.glob("statepoint.*.h5"))  # no transport was run
 
 
@@ -281,7 +278,63 @@ def test_plot_results_draws_a_spectrum_from_a_statepoint(tmp_path):
 
     assert result["status"] == "success", result
     assert result["plot_type"] == "spectrum" and result["tally_name"] == "spectrum"
-    assert (plot_dir / "tally.png").read_bytes()[:4] == b"\x89PNG"
+    assert (plot_dir / "spectrum.png").read_bytes()[:4] == b"\x89PNG"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_run_size_overrides_and_tallies_with_one_bin_filters_plot(tmp_path):
+    # The dry run's tallies: a thermal mesh map (mesh + one-bin energy filter) and a
+    # fuel spectrum (one-material filter + energy). Overrides change the run size.
+    import shutil
+
+    script = (
+        "import openmc, openmc.examples\n"
+        "model = openmc.examples.pwr_pin_cell()\n"
+        "model.settings.batches, model.settings.inactive, model.settings.particles = 100, 20, 10000\n"
+        "fuel = model.materials[0]\n"
+        "mesh = openmc.RegularMesh()\n"
+        "mesh.lower_left, mesh.upper_right, mesh.dimension = (-0.63, -0.63), (0.63, 0.63), (60, 60)\n"
+        "thermal = openmc.Tally(name='thermal flux map')\n"
+        "thermal.filters = [openmc.MeshFilter(mesh), openmc.EnergyFilter([0.0, 0.625])]\n"
+        "thermal.scores = ['flux']\n"
+        "spectrum = openmc.Tally(name='fuel flux spectrum')\n"
+        "spectrum.filters = [openmc.MaterialFilter([fuel]),\n"
+        "                    openmc.EnergyFilter.from_group_structure('CCFE-709')]\n"
+        "spectrum.scores = ['flux']\n"
+        "model.tallies = [thermal, spectrum]\n"
+        "model.export_to_model_xml()\n"
+    )
+    (tmp_path / "run_options.json").write_text(json.dumps({"particles": 500, "batches": 6, "inactive": 2}))
+
+    result = run(tmp_path, script)
+
+    assert result["status"] == "success", result
+    assert (result["particles"], result["batches"], result["inactive"]) == (500, 6, 2)
+    thermal, spectrum = result["tallies"]
+    assert thermal["filters"] == ["MeshFilter (60x60 bins)", "EnergyFilter (1 bin)"]
+    assert spectrum["filters"] == ["MaterialFilter (1 bin)", "EnergyFilter (709 bins)"]
+    for tally, plot_type in (("thermal flux map", "mesh map"), ("fuel flux spectrum", "spectrum")):
+        plot_dir = tmp_path / plot_type.replace(" ", "_")
+        plot_dir.mkdir()
+        shutil.copy(next(tmp_path.glob("statepoint.*.h5")), plot_dir / "statepoint.h5")
+        (plot_dir / "model.py").write_text(script)
+        (plot_dir / "plot_options.json").write_text(json.dumps({"tally": tally}))
+        runner.main(plot_dir, plot_results=True)
+        plotted = json.loads((plot_dir / "result.json").read_text())
+        assert plotted["status"] == "success", plotted
+        assert plotted["plot_type"] == plot_type
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_inactive_batches_must_be_fewer_than_batches(tmp_path):
+    (tmp_path / "run_options.json").write_text(json.dumps({"inactive": 100}))
+    script = "import openmc.examples\nopenmc.examples.pwr_pin_cell().export_to_model_xml()\n"
+
+    result = run(tmp_path, script)
+
+    assert result["stage"] == "settings" and "more batches" in result["error"]
 
 
 # --- --validate --------------------------------------------------------------------
@@ -331,7 +384,7 @@ def test_the_examples_pass_validation(tmp_path, example):
     failed = {name: c["detail"] for name, c in checks.items() if name != "_result" and not c["passed"]}
     assert not failed
     result = checks["_result"]
-    assert result["plots"] == ["geometry_xy.png", "geometry_xz.png"]
+    assert result["plots"] == []  # plots only as evidence of overlaps
     assert all(m["density_g_cm3"] and m["elements"] for m in result["materials"])
 
 
@@ -352,3 +405,5 @@ def test_validation_catches_planted_errors(tmp_path, fuel_region, water_region, 
     checks = validate(tmp_path, script)
 
     assert {name for name, c in checks.items() if name != "_result" and not c["passed"]} == failing
+    expected = ["geometry_xy.png", "geometry_xz.png"] if "overlaps in plots" in failing else []
+    assert checks["_result"]["plots"] == expected
