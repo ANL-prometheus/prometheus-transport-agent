@@ -40,6 +40,15 @@
 - Lattices: `openmc.RectLattice` with `pitch`, `lower_left`, a 2D array of
   universes (row 0 is the top row, at the largest y) and `outer`. Pin universes are
   unbounded outside their last cylinder.
+- Pin cells, assemblies and cores are 2D (infinite in z: no z planes, every cell
+  unbounded in z) unless the spec gives a height or axial features. A reflector or
+  vacuum boundary then applies radially only.
+- A standard 17x17 PWR assembly has 24 guide tubes and a central instrument tube
+  (water-filled Zr tubes) at these (row, column) lattice positions, 0-based;
+  never a regular grid:
+  (2, 5), (2, 8), (2, 11), (3, 3), (3, 13), (5, 2), (5, 5), (5, 8), (5, 11), (5, 14),
+  (8, 2), (8, 5), (8, 8), (8, 11), (8, 14), (11, 2), (11, 5), (11, 8), (11, 11), (11, 14),
+  (13, 3), (13, 13), (14, 5), (14, 8), (14, 11)
 
 ## Settings
 - Eigenvalue: `run_mode = "eigenvalue"`, `particles`, `batches`, `inactive`
@@ -57,3 +66,15 @@
   `SurfaceFilter`, `EnergyFilter`, `MeshFilter` on an `openmc.RegularMesh`) and
   scores (`flux`, `fission`, `absorption`, `current`, `pulse-height`, ...).
 - Pass them as `openmc.Model(..., tallies=openmc.Tallies([...]))`.
+- For a flux map: a `flux` tally with a `MeshFilter` on a 2D `openmc.RegularMesh`
+  (two dimensions, x and y) covering the region asked for (the fuel, the lattice,
+  or the whole model), with about one mesh cell per pin or finer (e.g. 17x17 pins:
+  34x34 or more). A "fine" map has a few hundred bins per side (e.g. 300x300); it
+  looks smooth but needs more particles. For a thermal flux map, add a one-bin
+  `EnergyFilter([0.0, 0.625])`. Name it e.g. "thermal flux map".
+- For an energy spectrum: a `flux` tally with
+  `openmc.EnergyFilter.from_group_structure("CCFE-709")` (a fine structure, so
+  the plot is a smooth curve), plus a one-bin `CellFilter` or `MaterialFilter`
+  for the region (e.g. the fuel). Name it e.g. "fuel flux spectrum".
+- A tally is plotted over its one filter with more than one bin; every other
+  filter on it must have a single bin.

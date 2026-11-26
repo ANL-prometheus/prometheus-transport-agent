@@ -2,6 +2,9 @@
 
 Pattern: materials with explicit nuclides, cylinders inside a reflective square
 prism, a fission source constrained to fissionable material.
+
+Dimensions and densities are representative values for illustration, not
+from a cited benchmark.
 """
 
 import openmc

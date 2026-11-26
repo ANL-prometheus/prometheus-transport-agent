@@ -3,6 +3,9 @@
 Pattern: fixed-source run mode, a monoenergetic isotropic point source, nested
 spheres with a vacuum outer boundary, and tallies: an energy spectrum in a cell
 and the current leaving through a surface.
+
+The concrete composition and dimensions are representative values for
+illustration, not from a cited benchmark.
 """
 
 import openmc

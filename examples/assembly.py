@@ -2,6 +2,10 @@
 
 Pattern: pin universes, a RectLattice with an outer universe, a reflective box
 around the lattice, and a fission source over the lattice.
+
+Dimensions and densities are representative values for illustration, not
+from a cited benchmark. The guide-tube positions are the standard 17x17 layout
+(as in openmc.examples.pwr_assembly).
 """
 
 import numpy as np
