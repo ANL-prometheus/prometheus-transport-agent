@@ -732,3 +732,57 @@ def test_report_values_read_naturally():
     positions = [[2, 5], [2, 8], [2, 11], [3, 3]]
     assert agent_module._value(positions) == "4 positions: (2, 5), (2, 8), (2, 11), …"
     assert agent_module._value([0.0, 0.625]) == "0, 0.625"
+
+
+async def attach(agent, monkeypatch, path):
+    async def resolve(artifact_id, **kw):
+        assert artifact_id == "art-9"
+        return path
+
+    monkeypatch.setattr(agent, "get_artifact_file_path", resolve)
+
+
+async def test_build_reads_a_structured_design_document(
+    agent, llm, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [json.dumps(SPEC), script_reply("GOOD")]
+    spec_file = tmp_path / "assembly.yaml"
+    spec_file.write_text("geometry:\n  pin_pitch_cm: 1.26\n")
+    await attach(agent, monkeypatch, spec_file)
+
+    result = await build(agent, context, event_queue, document_artifact_id="art-9")
+
+    assert result["status"] == "success", result
+    request = llm.requests[0]["messages"][1]["content"]
+    assert 'Design document "assembly.yaml"' in request and '"pin_pitch_cm": 1.26' in request
+
+
+async def test_build_reads_a_markdown_specification_as_text(
+    agent, llm, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [json.dumps(SPEC), script_reply("GOOD")]
+    spec_file = tmp_path / "spec.md"
+    spec_file.write_text("# Assembly\n\n| Pin pitch | 1.26 cm |\n")
+    await attach(agent, monkeypatch, spec_file)
+
+    result = await build(agent, context, event_queue, document_artifact_id="art-9")
+
+    assert result["status"] == "success", result
+    assert "| Pin pitch | 1.26 cm |" in llm.requests[0]["messages"][1]["content"]
+
+
+@pytest.mark.parametrize("name, content", [
+    ("bad.json", b"not json"), ("list.yaml", b"- 1\n- 2\n"), ("drawing.pdf", b"%PDF-1.7\x00\x01"),
+])
+async def test_an_unusable_design_document_is_refused(
+    agent, monkeypatch, tmp_path, name, content, context, event_queue
+):
+    spec_file = tmp_path / name
+    spec_file.write_bytes(content)
+    await attach(agent, monkeypatch, spec_file)
+
+    result = await build(agent, context, event_queue, document_artifact_id="art-9")
+
+    assert result["status"] == "error" and "design document" in result["error"]

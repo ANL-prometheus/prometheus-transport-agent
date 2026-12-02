@@ -80,6 +80,8 @@ VALIDATE_TIMEOUT_S = 180.0
 SPEC_FLAVOR = "medium"  # LLM flavors, mapped to models by LLM_CONFIG_PROFILE
 SCRIPT_FLAVOR = "large"
 DENSITY_TOLERANCE = 0.01  # relative; spec vs model
+MAX_DOCUMENT_BYTES = 100_000
+STRUCTURED_SUFFIXES = {".json": "JSON", ".yaml": "YAML", ".yml": "YAML"}
 # Where a spec parameter comes from. Only "assumed" values need a reason; "derived"
 # values are computed from others, "setting" ones configure the run or tallies.
 PARAMETER_SOURCES = ("request", "document", "assumed", "derived", "setting")
@@ -997,10 +999,15 @@ class PrometheusTransportAgent(PrometheusAgent):
         fixed = params.get("parameters") or {}
         if not isinstance(fixed, dict):
             return {"status": "error", "error": "parameters must be an object of name: value"}
+        document = None
+        if params.get("document_artifact_id"):
+            document, problem = await self._design_document(params, context)
+            if problem:
+                return {"status": "error", "error": problem}
 
         go_background = self._backgrounder(context, event_queue)
         task = asyncio.create_task(
-            self._build_model(intent.strip(), fixed, context, event_queue, go_background)
+            self._build_model(intent.strip(), fixed, context, event_queue, go_background, document)
         )
         try:
             done, _ = await asyncio.wait({task}, timeout=background_after_s())
@@ -1014,6 +1021,41 @@ class PrometheusTransportAgent(PrometheusAgent):
             with suppress(asyncio.CancelledError, RunRefused):
                 await task
             raise
+
+    async def _design_document(
+        self, params: dict[str, Any], context: RequestContext
+    ) -> tuple[tuple[str, dict[str, Any] | str] | None, str | None]:
+        """(file name, content) of the attached design document, or an error. JSON and
+        YAML become structured parameters; Markdown or other text is passed as text."""
+        import yaml
+
+        try:
+            path = await self.get_artifact_file_path(
+                str(params["document_artifact_id"]), context=context, artifacts=params.get("artifacts")
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return None, f"Could not get the design document: {exc}"
+        if path.stat().st_size > MAX_DOCUMENT_BYTES:
+            return None, f"The design document is larger than {MAX_DOCUMENT_BYTES // 1000} kB."
+        try:
+            text = path.read_text()
+        except UnicodeDecodeError:
+            text = "\0"
+        if "\0" in text:
+            return None, ("The design document is not a text file. Attach Markdown, plain text, "
+                          "JSON or YAML (PDFs are not supported yet).")
+        kind = STRUCTURED_SUFFIXES.get(path.suffix.lower())
+        try:
+            data = yaml.safe_load(text) if kind == "YAML" else json.loads(text)
+        except (json.JSONDecodeError, yaml.YAMLError) as exc:
+            if kind:
+                return None, f"The design document is not valid {kind}: {exc}"
+            data = None
+        if isinstance(data, dict):
+            return (path.name, data), None
+        if kind:
+            return None, f"The design document must hold a {kind} mapping of design parameters."
+        return (path.name, text), None
 
     async def _ask_llm(
         self, context: RequestContext, messages: list[dict[str, str]], flavor: str
@@ -1029,9 +1071,21 @@ class PrometheusTransportAgent(PrometheusAgent):
         intent: str,
         fixed: dict[str, Any],
         usage: Counter,
+        document: tuple[str, dict[str, Any] | str] | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """The model specification from the design intent, or an error message."""
+        """The model specification from the design intent (and a parameter file), or an
+        error message."""
         request = f"Design intent:\n{intent}"
+        if document:
+            name, content = document
+            body = json.dumps(content, indent=2) if isinstance(content, dict) else content
+            request += (
+                f'\n\nDesign document "{name}". Use every value it states exactly, with '
+                f'"source": "document" and "document": "{name}". Translate engineering '
+                "descriptions (e.g. an enrichment, a boron concentration, natural zirconium) "
+                "into compositions, and record each translation as a derived parameter.\n"
+                f"--- {name} ---\n{body}\n--- end of {name} ---"
+            )
         if fixed:
             request += (
                 "\n\nParameters already fixed by the caller (use them exactly, source "
@@ -1129,6 +1183,7 @@ class PrometheusTransportAgent(PrometheusAgent):
         context: RequestContext,
         event_queue: EventQueue,
         go_background: Callable[[str], Awaitable[None]],
+        document: tuple[str, dict[str, Any] | str] | None = None,
     ) -> dict[str, Any]:
         usage: Counter = Counter()
 
@@ -1139,7 +1194,7 @@ class PrometheusTransportAgent(PrometheusAgent):
             await go_background(f"Waiting for a free OpenMC slot to check the model: {ahead} run(s) ahead.")
 
         await status("Writing the model specification…")
-        spec, error = await self._specify(context, intent, fixed, usage)
+        spec, error = await self._specify(context, intent, fixed, usage, document)
         if spec is None:
             return {"status": "error", "error": error}
 
