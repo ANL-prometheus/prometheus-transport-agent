@@ -108,7 +108,7 @@ logs: validate-network
 AGENT_IMAGE := prometheus_transport_agent-prometheus-transport-agent
 NUCLEAR_DATA ?= $(or $(call read_dotenv,NUCLEAR_DATA_DIR),$(call read_dotenv,NUCLEAR_DATA_VOLUME),openmc_endfb-vii.1)
 
-.PHONY: eval eval-reference
+.PHONY: eval eval-reference check-spec
 
 eval: ##@ Run evaluation tasks through the platform (TASKS="id ..." REPEAT=n)
 	uv run python evals/run_eval.py $(TASKS) $(if $(REPEAT),--repeat $(REPEAT),)
@@ -123,3 +123,11 @@ eval-reference: ##@ Run a task's reference model in the agent image and print k-
 		 /opt/openmc/bin/python -c "import glob, openmc; \
 		 sp = openmc.StatePoint(sorted(glob.glob(\"statepoint.*.h5\"))[-1]); \
 		 print(f\"keff: {sp.keff.n:.6f}\nkeff_std: {sp.keff.s:.6f}\")"'
+
+check-spec: ##@ Check a generated model against the PWR assembly specification (SCRIPT=path/to/model.py)
+	@test -n "$(SCRIPT)" || { echo "Set SCRIPT=<path to model.py>"; exit 1; }
+	docker run --rm --user openmc -w /tmp \
+		-v "$(CURDIR)/evals/references":/ref:ro -v "$(abspath $(dir $(SCRIPT)))":/model:ro \
+		-v "$(NUCLEAR_DATA)":/nuclear_data:ro -e OPENMC_CROSS_SECTIONS=/nuclear_data/cross_sections.xml \
+		--entrypoint /opt/openmc/bin/python $(AGENT_IMAGE) \
+		/ref/pwr_assembly_spec_check.py /model/$(notdir $(SCRIPT))
