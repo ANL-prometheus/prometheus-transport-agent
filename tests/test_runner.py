@@ -186,6 +186,8 @@ def test_results_include_estimators_and_tallies(tmp_path):
     assert {row["score"] for row in spectrum["rows"]} == {"flux", "fission"}
     assert all(row["mean"] > 0 for row in spectrum["rows"])
     assert flux_map["n_rows"] == 400 and "rows" not in flux_map  # too big to list
+    u = flux_map["uncertainty"]  # measured, after the run
+    assert 0 < u["median_relative"] <= u["p95_relative"] and 0 <= u["unscored_fraction"] < 1
     assert not list(tmp_path.glob("*.png"))  # geometry is plotted only on request
 
 
@@ -385,6 +387,12 @@ def test_the_examples_pass_validation(tmp_path, example):
     assert not failed
     result = checks["_result"]
     assert result["plots"] == []  # plots only as evidence of overlaps
+    assert result["openmc_version"]
+    # The report's tally table comes from the model itself.
+    if example.stem == "shielding_sphere":
+        assert [t["name"] for t in result["tallies"]] == [
+            "flux spectrum outside the shield", "current through the outer shield surface"]
+        assert "709 energy groups" in result["tallies"][0]["filters"][1]
     assert all(m["density_g_cm3"] and m["elements"] for m in result["materials"])
 
 

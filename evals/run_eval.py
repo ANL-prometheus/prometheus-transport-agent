@@ -156,10 +156,27 @@ async def run_task(platform: Platform, task: dict) -> Run:
     return run
 
 
+ROWS = {
+    "Particles per batch": "particles",
+    "Batches": "batches",
+    "Inactive batches": "inactive",
+    "Nuclear data": "nuclear_data_library",
+    "OpenMC": "openmc_version",
+}
+
+
 def run_data(report: str) -> dict | None:
-    """The run's numbers from the JSON comment at the end of the agent's run report."""
-    match = re.search(r"<!-- openmc-run (\{.*\}) -->", report)
-    return json.loads(match.group(1)) if match else None
+    """The run's numbers from the agent's run report (its visible lines)."""
+    match = re.search(r"\*\*k-eff = ([0-9.]+) ± ([0-9.eE+-]+)\*\*", report)
+    if not match:
+        return None
+    data = {"keff": float(match.group(1)), "keff_std": float(match.group(2))}
+    for label, key in ROWS.items():
+        row = re.search(rf"^\| {re.escape(label)} \| ([^|]+) \|$", report, re.MULTILINE)
+        if row:
+            value = row.group(1).strip()
+            data[key] = int(value.replace(",", "")) if value.replace(",", "").isdigit() else value
+    return data
 
 
 # --- Checks: each returns (passed, detail) ----------------------------------------

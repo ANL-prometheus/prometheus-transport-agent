@@ -183,6 +183,24 @@ def _filter_label(f) -> str:
     return f"{type(f).__name__} ({size})"
 
 
+def mesh_uncertainty(tally) -> dict:
+    """Relative statistical uncertainty over a mesh tally's bins: median and 95th
+    percentile over the scored bins, and the share of bins that scored nothing."""
+    import numpy as np
+
+    mean = np.asarray(tally.mean, float).ravel()
+    std = np.asarray(tally.std_dev, float).ravel()
+    scored = mean > 0
+    if not scored.any():
+        return {"scored_fraction": 0.0}
+    rel = std[scored] / mean[scored]
+    return {
+        "median_relative": _finite(np.median(rel)),
+        "p95_relative": _finite(np.percentile(rel, 95)),
+        "unscored_fraction": _finite(1 - scored.mean()),
+    }
+
+
 def summarize_tally(tally) -> dict:
     """One tally's description, plus its values when it is small."""
     summary = {
@@ -192,6 +210,8 @@ def summarize_tally(tally) -> dict:
         "nuclides": [str(n) for n in tally.nuclides],
         "filters": [_filter_label(f) for f in tally.filters],
     }
+    if any(type(f).__name__ == "MeshFilter" for f in tally.filters):
+        summary["uncertainty"] = mesh_uncertainty(tally)
     try:
         df = tally.get_pandas_dataframe()
         df.columns = [_column_name(c) for c in df.columns]
@@ -656,14 +676,14 @@ def _check_nuclear_data(model) -> dict:
         missing |= {name for name, _ in mat._sab if name not in available}
     if missing:
         return _check("nuclear data", False, f"Not in the nuclear data library: {', '.join(sorted(missing))}.")
-    return _check("nuclear data", True, "Every nuclide and thermal scattering table is in the library.")
+    return _check("nuclear data", True, "Required nuclide and thermal scattering data are available.")
 
 
 def _check_densities(materials: list[dict]) -> dict:
     bad = [m["name"] or f"material {m['id']}" for m in materials if not m["density_g_cm3"]]
     if bad:
         return _check("densities", False, f"No usable density: {', '.join(bad)}.")
-    return _check("densities", True, "Every material has a density.")
+    return _check("densities", True, "All materials have assigned densities.")
 
 
 def _check_settings(model) -> dict:
@@ -704,7 +724,8 @@ def _check_plot_overlaps(model) -> dict:
     if found:
         return _check("overlaps in plots", False,
                       f"Overlapping cells in the central {' and '.join(found)} slice(s); they are red in the plots.")
-    return _check("overlaps in plots", True, "No overlaps in the central x-y and x-z slices.")
+    return _check("overlaps in plots", True,
+                  "No overlaps detected in the sampled central x-y and x-z slices.")
 
 
 def _debug_run(model, workdir: Path, real_run) -> list[dict]:
@@ -723,7 +744,7 @@ def _debug_run(model, workdir: Path, real_run) -> list[dict]:
     debug = workdir / DEBUG_DIR
     debug.mkdir(exist_ok=True)
     model.export_to_model_xml(debug / "model.xml")
-    run = f"{DEBUG_BATCHES} batches of {DEBUG_PARTICLES} particles in geometry-debug mode"
+    run = f"{DEBUG_BATCHES} batches of {DEBUG_PARTICLES:,} particles"
     try:
         real_run(geometry_debug=True, output=False, cwd=str(debug))
     except Exception as exc:
@@ -741,9 +762,53 @@ def _debug_run(model, workdir: Path, real_run) -> list[dict]:
         return [_check("overlaps", True, "None found before the run stopped."),
                 _check("lost particles", True, "None before the run stopped."),
                 _check("short test run", False, message[-1500:])]
-    return [_check("overlaps", True, f"None found in {run}."),
-            _check("lost particles", True, f"None in {run}."),
-            _check("short test run", True, f"Completed {run}.")]
+    return [_check("overlaps", True, f"No overlaps detected during geometry-debug transport ({run})."),
+            _check("lost particles", True, f"No lost particles in the geometry-debug test transport ({run})."),
+            _check("short test run", True, f"{run[0].upper()}{run[1:]} completed in geometry-debug mode.")]
+
+
+
+
+def _energy_text(f) -> str:
+    import numpy as np
+
+    edges = np.asarray(f.values, float)
+    if f.num_bins == 1:
+        return _energy_range(edges[0], edges[1])
+    return f"{f.num_bins} energy groups, {_energy(edges[0])} to {_energy(edges[-1])}"
+
+
+def describe_tallies(model) -> list[dict]:
+    """Each tally as {name, scores, filters: [readable text]}, from the actual model."""
+    import openmc
+
+    names = {}
+    for kind, items in (("cell", model.geometry.get_all_cells()),
+                        ("material", model.geometry.get_all_materials()),
+                        ("surface", model.geometry.get_all_surfaces())):
+        names[kind] = {i: getattr(v, "name", "") or f"{kind} {i}" for i, v in items.items()}
+    described = []
+    for t in model.tallies:
+        filters = []
+        for f in t.filters:
+            if isinstance(f, openmc.MeshFilter) and getattr(f.mesh, "dimension", None) is not None:
+                dims = [int(d) for d in f.mesh.dimension]
+                text = " × ".join(map(str, dims)) + " mesh"
+                lower, upper = f.mesh.lower_left, f.mesh.upper_right
+                if lower is not None and upper is not None and dims:
+                    text += f", {(upper[0] - lower[0]) / dims[0] * 10:.3g} mm bins"
+                filters.append(text)
+            elif isinstance(f, (openmc.EnergyFilter, openmc.EnergyoutFilter)):
+                filters.append(_energy_text(f))
+            else:
+                kind = type(f).__name__.removesuffix("Filter").lower()
+                bins = [int(b) for b in f.bins] if kind in names else []
+                labels = [names[kind].get(b, f"{kind} {b}") for b in bins]
+                filters.append(", ".join(labels) if labels and len(labels) <= 3
+                               else _filter_label(f))
+        described.append({"name": t.name or f"tally {t.id}", "scores": [str(x) for x in t.scores],
+                          "filters": filters})
+    return described
 
 
 def validate(workdir: Path, real_run) -> dict:
@@ -764,8 +829,12 @@ def validate(workdir: Path, real_run) -> dict:
             "batches": model.settings.batches,
             "inactive": model.settings.inactive,
         }
+        tallies = describe_tallies(model)
+    import openmc
+
     result = {"status": "success", "checks": checks, "materials": materials,
-              "settings": settings, "plots": []}
+              "settings": settings, "tallies": tallies, "warnings": [],
+              "openmc_version": openmc.__version__, "plots": []}
     # Plots and runs load the materials into OpenMC's library, which ends this
     # process on a missing nuclide or density: check those first.
     if not all(c["passed"] for c in checks[:2]):

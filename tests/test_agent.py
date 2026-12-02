@@ -86,9 +86,16 @@ async def test_success_returns_keff_and_artifacts(agent, monkeypatch, tmp_path, 
     assert report["mime_type"] == "text/markdown"  # rendered inline, unlike JSON dumps
     text = report["data"].decode()
     assert "**k-eff = 1.16054 ± 0.00056**" in text
-    # The hidden data line the evaluation reads k-eff back from.
-    data = json.loads(text.split("<!-- openmc-run ")[1].split(" -->")[0])
-    assert data["keff"] == 1.16054 and data["nuclear_data_library"] == "ENDF/B-VII.1"
+    assert "<!--" not in text  # the platform shows HTML comments as text
+    # The numbers travel as artifact metadata, and the evaluation reads them back
+    # from the visible report.
+    assert json.loads(report["metadata"]["openmc_run"])["keff"] == 1.16054  # flat: a string
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
+    from run_eval import run_data
+
+    data = run_data(text)
+    assert data["keff"] == 1.16054 and data["keff_std"] == 0.00056
+    assert data["nuclear_data_library"] == "ENDF/B-VII.1" and data["batches"] == 20
     agent.send_json_artifact.assert_not_awaited()
 
 
@@ -511,12 +518,15 @@ SPEC = {
     ],
     "settings": {"particles": 10000, "batches": 100, "inactive": 20},
     "parameters": [
-        {"name": "enrichment", "value": 3.0, "unit": "wt%", "source": "request"},
+        {"name": "enrichment", "value": 3.0, "unit": "wt%", "source": "request", "category": "materials"},
         {"name": "fuel density", "value": 10.4, "unit": "g/cm3", "source": "assumed",
-         "reason": "typical UO2"},
-        {"name": "particles per batch", "value": 10000, "unit": "", "source": "setting"},
+         "category": "materials", "reason": "typical UO2"},
+        {"name": "pin pitch", "value": 1.26, "unit": "cm", "source": "assumed",
+         "category": "geometry", "reason": "representative"},
+        {"name": "U-235 atom fraction", "value": 0.0304, "unit": "", "source": "derived"},
     ],
-    "concerns": [],
+    "limitations": ["Axially infinite pin cell."],
+    "warnings": [],
 }
 
 # Reports the checks and materials a real validation would, steered by markers in
@@ -538,7 +548,10 @@ for name in plots:  # only a model with overlaps gets plots, as evidence
          "elements": ["O", "U"], "s_alpha_beta": []},
         {"name": "Water", "density_g_cm3": 0.74, "elements": ["H", "O"],
          "s_alpha_beta": ["c_H_in_H2O"]}],
-    "settings": {"run_mode": "eigenvalue"},
+    "settings": {"run_mode": "eigenvalue", "particles": 10000, "batches": 100, "inactive": 20},
+    "tallies": [{"name": "flux map", "scores": ["flux"], "filters": ["300 × 300 mesh, 0.042 mm bins"]}],
+    "warnings": ["The 300 × 300 mesh of 'flux map' has about 9 active particle histories per bin."],
+    "openmc_version": "0.16.0",
     "plots": plots}))
 """
 
@@ -578,7 +591,6 @@ async def test_build_returns_a_checked_model_with_its_assumptions(
 
     assert result["status"] == "success", result
     assert result["valid"] and result["attempts"] == 1
-    assert result["assumptions"] == ["fuel density = 10.4 g/cm3 (typical UO2)"]
     assert "fuel density = 10.4 g/cm3" in result["message"]
     assert "script_artifact_id" in result["message"]
     assert [r["flavor"] for r in llm.requests] == ["medium", "large"]
@@ -589,13 +601,27 @@ async def test_build_returns_a_checked_model_with_its_assumptions(
     assert "geometry_plot_artifact_ids" not in result
     assert report["mime_type"] == "text/markdown"
     text = report["data"].decode()
-    assert "## From your request" in text and "| enrichment | 3 wt% |" in text
-    assert "## Key assumptions (representative values, not from a cited benchmark)" in text and "| fuel density | 10.4 g/cm3 | typical UO2 |" in text
-    assert "**All 4 automated checks passed.**" in text and "Built with 200 LLM tokens" in text
-    # Settings and derived values come last, compactly, and are not "assumptions".
-    assert text.index("## Checks") < text.index("## Derived values and settings")
-    assert "particles per batch 10000." in text
-    assert result["assumptions"] == ["fuel density = 10.4 g/cm3 (typical UO2)"]
+    assert "**All 4 automated checks passed.**" in text
+    # The input is referenced once; its requirements aren't repeated in the report,
+    # but the structured spec travels with it as metadata.
+    assert "**Request:** A PWR pin cell at 3% enrichment" in text
+    assert "User requirements" not in text and "| enrichment |" not in text
+    assert "<!--" not in text
+    assert json.loads(report["metadata"]["openmc_spec"])["parameters"][0] == SPEC["parameters"][0]
+    # Assumptions are grouped by category, geometry first.
+    assert text.index("**Geometry**") < text.index("| pin pitch | 1.26 cm | representative |")
+    assert text.index("**Materials**") < text.index("| fuel density | 10.4 g/cm3 | typical UO2 |")
+    # The sections come in the report's order; settings and tallies come from the model.
+    order = ["## Assumptions", "## Modeling and simulation choices", "## Tallies",
+             "## Derived quantities", "## Modeling limitations", "## Warnings",
+             "## Automated checks", "Execution: 1 attempt, 200 LLM tokens"]
+    assert [text.index(h) for h in order] == sorted(text.index(h) for h in order)
+    assert "| Active particle histories | 800,000 |" in text
+    assert "| flux map | flux | 300 × 300 mesh, 0.042 mm bins |" in text
+    assert "about 9 active particle histories per bin" in text  # the validator's warnings
+    assert result["warnings"] and result["limitations"] == ["Axially infinite pin cell."]
+    assert result["assumptions"] == ["fuel density = 10.4 g/cm3 (typical UO2)",
+                                     "pin pitch = 1.26 cm (representative)"]
     assert result["llm_tokens"] == 200
     agent.send_json_artifact.assert_not_awaited()
 
@@ -637,7 +663,8 @@ async def test_build_catches_a_model_that_differs_from_its_spec(
 
     assert result["status"] == "success" and result["attempts"] == 2
     repair = llm.requests[2]["messages"][1]["content"]
-    assert 'matches the spec: "UO2 fuel": density 5 g/cm3 in the model, 10.4 in the spec' in repair
+    assert ('material specification consistency: "UO2 fuel": density 5 g/cm3 in the model, '
+            "10.4 in the spec") in repair
 
 
 async def test_build_gives_up_on_an_unusable_spec(agent, llm, context, event_queue):
@@ -731,7 +758,8 @@ def test_run_report_notes_overrides_and_shows_leakage_in_percent():
 def test_report_values_read_naturally():
     positions = [[2, 5], [2, 8], [2, 11], [3, 3]]
     assert agent_module._value(positions) == "4 positions: (2, 5), (2, 8), (2, 11), …"
-    assert agent_module._value([0.0, 0.625]) == "0, 0.625"
+    assert agent_module._value([0.0, 0.625]) == "0.0, 0.625"
+    assert agent_module._value(10.29769) == "10.29769"  # supplied precision is kept
 
 
 async def attach(agent, monkeypatch, path):
@@ -786,3 +814,60 @@ async def test_an_unusable_design_document_is_refused(
     result = await build(agent, context, event_queue, document_artifact_id="art-9")
 
     assert result["status"] == "error" and "design document" in result["error"]
+
+
+def test_an_older_spec_with_concerns_still_reports_them():
+    old = {**SPEC, "concerns": ["Fresh fuel only."]}
+    old.pop("limitations")
+    report = agent_module.model_report(old, {"checks": []}, True, 1, {})
+    assert "## Modeling limitations" in report and "- Fresh fuel only." in report
+
+
+def test_report_omits_empty_sections_and_shows_multiline_values_as_blocks():
+    spec = {**SPEC, "parameters": [
+        {"name": "lattice layout", "value": "FFG\nFGF\nGFF", "source": "setting",
+         "category": "geometry", "reason": "from the map"},
+        {"name": "U-235 atom fraction", "value": 0.024299, "source": "derived",
+         "category": "materials", "reason": "from 2.4 wt%"},
+    ], "limitations": [], "warnings": []}
+
+    report = agent_module.model_report(spec, {"checks": []}, True, 1, {},
+                                       source=agent_module.input_label("2f4d8fc2b1c59d73-spec.md", ""))
+
+    assert "**Specification:** spec.md" in report and "2f4d8fc2" not in report
+    for absent in ("## Assumptions", "## Modeling limitations", "## Warnings", "## Automated checks"):
+        assert absent not in report
+    assert "| lattice layout | see below | from the map |" in report
+    assert "```\nFFG\nFGF\nGFF\n```" in report
+    assert "| U-235 atom fraction | 0.024299 | from 2.4 wt% |" in report
+
+
+def test_run_report_shows_mesh_uncertainty():
+    report = agent_module.run_report({"keff": 1.0, "keff_std": 0.001, "tallies": [
+        {"name": "flux map", "scores": ["flux"], "filters": ["MeshFilter (300x300 bins)"],
+         "uncertainty": {"median_relative": 0.031, "p95_relative": 0.074, "unscored_fraction": 0.008}},
+    ]})
+    assert "median 3.1%, 95th percentile 7.4%; 0.8% of bins unscored" in report
+
+
+async def test_a_refused_metadata_upload_still_delivers_the_build(
+    agent, llm, monkeypatch, tmp_path, context, event_queue
+):
+    # DeepLynx refused nested metadata once ("maximum allowed depth of 3"), which lost
+    # whole builds: the file must still be delivered, without the metadata.
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [json.dumps(SPEC), script_reply("GOOD")]
+    real_upload = agent.send_deeplynx_artifact
+
+    async def picky_upload(**kw):
+        if kw.get("metadata"):
+            raise RuntimeError("The depth of the JSON structure exceeds the maximum allowed depth")
+        return await real_upload(**kw)
+
+    monkeypatch.setattr(agent, "send_deeplynx_artifact", picky_upload)
+
+    result = await build(agent, context, event_queue)
+
+    assert result["status"] == "success", result
+    script, report = agent.uploads
+    assert report["file_path"].name == "model_report.md" and report["metadata"] is None

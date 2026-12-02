@@ -80,8 +80,13 @@ VALIDATE_TIMEOUT_S = 180.0
 SPEC_FLAVOR = "medium"  # LLM flavors, mapped to models by LLM_CONFIG_PROFILE
 SCRIPT_FLAVOR = "large"
 DENSITY_TOLERANCE = 0.01  # relative; spec vs model
+# Compares the model's materials with the spec; geometry and tallies aren't compared yet.
+SPEC_CHECK = "material specification consistency"
 MAX_DOCUMENT_BYTES = 100_000
 STRUCTURED_SUFFIXES = {".json": "JSON", ".yaml": "YAML", ".yml": "YAML"}
+# Report sections for assumed parameters, in order; anything else goes under "Other".
+CATEGORIES = ("geometry", "materials", "boundary", "source", "settings", "tallies")
+
 # Where a spec parameter comes from. Only "assumed" values need a reason; "derived"
 # values are computed from others, "setting" ones configure the run or tallies.
 PARAMETER_SOURCES = ("request", "document", "assumed", "derived", "setting")
@@ -422,8 +427,9 @@ def compare_with_spec(spec: dict[str, Any], materials: list[dict[str, Any]]) -> 
     for extra in model.values():
         problems.append(f'material "{extra.get("name")}" is not in the spec')
     if problems:
-        return check("matches the spec", False, "; ".join(problems) + ".")
-    return check("matches the spec", True, "Materials, densities, elements and thermal scattering match the spec.")
+        return check(SPEC_CHECK, False, "; ".join(problems) + ".")
+    return check(SPEC_CHECK, True,
+                 "Material names, densities, elements and thermal scattering match the specification.")
 
 
 def assumption_lines(spec: dict[str, Any]) -> list[str]:
@@ -446,7 +452,7 @@ def _value(value: Any) -> str:
             return f"{len(value)} values, {_value(value[0])} to {_value(value[-1])}"
         return ", ".join(_value(v) for v in value)
     if isinstance(value, float):
-        return f"{value:g}"
+        return repr(value)  # shortest round-trip form: 10.29769 stays 10.29769
     return str(value)
 
 
@@ -459,13 +465,61 @@ def _with_unit(p: dict[str, Any]) -> str:
     return f"{value} {p['unit']}" if p.get("unit") else value
 
 
+def _table(header: tuple[str, ...], rows: list[tuple]) -> list[str]:
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(_cell(c) for c in row) + " |" for row in rows]
+    return lines
+
+
+def input_label(document_name: str | None, intent: str) -> str:
+    """How the report names its input: the specification file once, or the request."""
+    if document_name:
+        # Uploaded files carry an internal id prefix, e.g. "2f4d8fc2b1c59d73-spec.md".
+        return f"**Specification:** {re.sub(r'^[0-9a-f]{8,}-', '', document_name)}"
+    short = intent if len(intent) <= 200 else intent[:197].rstrip() + "…"
+    return f"**Request:** {short}"
+
+
+def _grouped(params: list[dict[str, Any]], with_reason: bool, reason: str = "Reason") -> list[str]:
+    """Tables per category; multi-line values follow their table as blocks."""
+    lines: list[str] = []
+    groups = {c: [p for p in params if p.get("category") == c] for c in CATEGORIES}
+    groups["other"] = [p for p in params if p.get("category") not in CATEGORIES]
+    for category, rows in groups.items():
+        if not rows:
+            continue
+        blocks = []
+        table = []
+        for p in rows:
+            value = _with_unit(p)
+            if "\n" in value.strip():
+                blocks.append((p.get("name", ""), value.strip("\n")))
+                value = "see below"
+            row = (p.get("name", ""), value) + ((p.get("reason", ""),) if with_reason else ())
+            table.append(row)
+        lines += ["", f"**{category.capitalize()}**", ""]
+        lines += _table(("Parameter", "Value") + ((reason,) if with_reason else ()), table)
+        for name, block in blocks:
+            lines += ["", f"{name}:", "", "```", block, "```"]
+    return lines
+
+
 def model_report(
-    spec: dict[str, Any], checks: list[dict[str, Any]], valid: bool, attempts: int, usage: dict
+    spec: dict[str, Any],
+    validation: dict[str, Any],
+    valid: bool,
+    attempts: int,
+    usage: dict,
+    seconds: float | None = None,
+    source: str = "",
 ) -> str:
-    """The build as a Markdown page for the user, most important first: what came from
-    the request, the key assumptions with their reasons, concerns and checks; derived
-    values and settings last, compactly. The GUI renders text/markdown inline."""
-    params = spec.get("parameters") or []
+    """The build as a Markdown page about the constructed model and the agent's part
+    in it: assumptions, choices, tallies, derived quantities, limitations, checks.
+    The input is referenced once, not repeated; the full structured spec (with every
+    requirement and its provenance) travels as the artifact's metadata. Sections
+    with nothing to say are left out. The GUI renders text/markdown inline."""
+    params = [p for p in spec.get("parameters") or [] if isinstance(p, dict)]
+    checks = validation.get("checks") or []
     passed = sum(c["passed"] for c in checks)
     status = (
         f"All {len(checks)} automated checks passed" if valid
@@ -473,37 +527,72 @@ def model_report(
     )
     if attempts > 1:
         status += f" (after {attempts} attempts)"
-    lines = [f"# {spec['title']}", "", spec.get("summary", ""), "", f"**{status}.**"]
+    lines = [f"# {spec['title']}", ""]
+    if source:
+        lines += [source, ""]
+    lines += [f"**{status}.**", "", spec.get("summary", "")]
 
-    requested = [p for p in params if p.get("source") in ("request", "document")]
-    if requested:
-        lines += ["", "## From your request", "", "| Parameter | Value |", "|---|---|"]
-        lines += [f"| {_cell(p.get('name', ''))} | {_cell(_with_unit(p))} |" for p in requested]
     assumed = [p for p in params if p.get("source") == "assumed"]
     if assumed:
         # No reference library yet: every assumed value is representative, uncited.
-        lines += ["", "## Key assumptions (representative values, not from a cited benchmark)", "",
-                  "| Parameter | Value | Reason |", "|---|---|---|"]
-        lines += [
-            f"| {_cell(p.get('name', ''))} | {_cell(_with_unit(p))} | {_cell(p.get('reason', ''))} |"
-            for p in assumed
-        ]
-    concerns = [c for c in spec.get("concerns") or [] if c]
-    if concerns:
-        lines += ["", "## Concerns", ""] + [f"- {c}" for c in concerns]
-    lines += ["", "## Checks", ""]
-    lines += [f"- {'✓' if c['passed'] else '✗'} **{c['name']}**: {c['detail']}" for c in checks]
-    rest = [p for p in params if p.get("source") in ("derived", "setting")]
-    if rest:
-        lines += ["", "## Derived values and settings", ""]
-        lines.append("; ".join(f"{_cell(p.get('name', ''))} {_cell(_with_unit(p))}" for p in rest) + ".")
-    tokens = usage.get("total_tokens")
-    if tokens:
-        lines += ["", f"<sub>Built with {tokens:,} LLM tokens.</sub>"]
+        lines += ["", "## Assumptions (representative values, not from a cited benchmark)"]
+        lines += _grouped(assumed, with_reason=True)
+
+    chosen = [p for p in params if p.get("source") == "setting"]
+    settings = validation.get("settings") or {}
+    if chosen or settings.get("particles"):
+        lines += ["", "## Modeling and simulation choices (made by the agent)"]
+        if chosen:
+            lines += _grouped(chosen, with_reason=True)
+        if settings.get("particles"):
+            particles, batches = settings["particles"], settings.get("batches") or 0
+            eigenvalue = settings.get("run_mode") == "eigenvalue"
+            inactive = (settings.get("inactive") or 0) if eigenvalue else 0
+            rows = [("Run mode", settings.get("run_mode", "")), ("Particles per batch", f"{particles:,}"),
+                    ("Batches", batches)]
+            if eigenvalue:
+                rows += [("Inactive batches", inactive), ("Active batches", batches - inactive)]
+            rows.append(("Active particle histories", f"{particles * (batches - inactive):,}"))
+            lines += ["", "**Run settings**", ""] + _table(("Setting", "Value"), rows)
+
+    tallies = validation.get("tallies") or []
+    if tallies:
+        lines += ["", "## Tallies", ""]
+        lines += _table(("Tally", "Scores", "Filters"), [
+            (t["name"], ", ".join(t.get("scores") or []), "; ".join(t.get("filters") or []) or "none")
+            for t in tallies
+        ])
+
+    derived = [p for p in params if p.get("source") == "derived"]
+    if derived:
+        lines += ["", "## Derived quantities"]
+        lines += _grouped(derived, with_reason=any(p.get("reason") for p in derived), reason="Basis")
+
+    limitations = [c for c in (spec.get("limitations") or spec.get("concerns") or []) if c]
+    if limitations:
+        lines += ["", "## Modeling limitations", ""] + [f"- {c}" for c in limitations]
+    warnings_ = [w for w in (spec.get("warnings") or []) if w] + list(validation.get("warnings") or [])
+    if warnings_:
+        lines += ["", "## Warnings", ""] + [f"- {w}" for w in warnings_]
+
+    if checks:
+        lines += ["", "## Automated checks", ""]
+        lines += [f"- {'✓' if c['passed'] else '✗'} **{c['name']}**: {c['detail']}" for c in checks]
+        lines += ["", "These checks confirm that the model is well formed and runs. They compare the "
+                  "materials with the specification, but not the geometry or tallies, and they do "
+                  "not validate physical accuracy."]
+
+    meta = [f"{attempts} attempt{'s' if attempts != 1 else ''}"]
+    if usage.get("total_tokens"):
+        meta.append(f"{usage['total_tokens']:,} LLM tokens")
+    if seconds:
+        meta.append(f"built in {seconds:.0f} s")
+    if validation.get("openmc_version"):
+        meta.append(f"OpenMC {validation['openmc_version']}")
+    lines += ["", f"<sub>Execution: {', '.join(meta)}.</sub>"]
     return "\n".join(lines) + "\n"
 
 
-RUN_DATA_MARK = "openmc-run"  # the run report's hidden JSON line, for tools (evals)
 
 
 def _overrides(summary: dict[str, Any]) -> str:
@@ -516,9 +605,20 @@ def _overrides(summary: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def _uncertainty(tally: dict[str, Any]) -> str:
+    """A mesh tally's relative uncertainty in words; '' for other tallies."""
+    u = tally.get("uncertainty") or {}
+    if u.get("median_relative") is None:
+        return "no scores" if u else ""
+    text = f"median {100 * u['median_relative']:.1f}%, 95th percentile {100 * u['p95_relative']:.1f}%"
+    if u.get("unscored_fraction"):
+        text += f"; {100 * u['unscored_fraction']:.1f}% of bins unscored"
+    return text
+
+
 def run_report(summary: dict[str, Any]) -> str:
-    """The run as a Markdown page for the user. It ends with the summary as JSON in an
-    HTML comment (invisible when rendered), so tools can read the numbers back."""
+    """The run as a Markdown page for the user. The numbers also travel as the
+    artifact's metadata, for tools."""
     lines = ["# OpenMC run", ""]
     if summary.get("keff") is not None:
         lines.append(f"**k-eff = {summary['keff']:.5f} ± {_fmt(summary.get('keff_std'))}**")
@@ -555,15 +655,14 @@ def run_report(summary: dict[str, Any]) -> str:
     lines += [f"| {name} | {_cell(value)} |" for name, value in rows if value is not None]
     tallies = summary.get("tallies") or []
     if tallies:
-        lines += ["", "## Tallies", "", "| Tally | Scores | Filters |", "|---|---|---|"]
+        lines += ["", "## Tallies", "", "| Tally | Scores | Filters | Statistical uncertainty |",
+                  "|---|---|---|---|"]
         for t in tallies:
             lines.append(
                 f"| {_cell(t.get('name') or t.get('id'))} | {_cell(', '.join(t.get('scores') or []))}"
-                f" | {_cell(', '.join(t.get('filters') or []) or 'none')} |"
+                f" | {_cell(', '.join(t.get('filters') or []) or 'none')} | {_cell(_uncertainty(t))} |"
             )
         lines += ["", "_Tally values are in the statepoint; ask for a plot to see them._"]
-    data = {k: v for k, v in summary.items() if k != "tallies"}
-    lines += ["", f"<!-- {RUN_DATA_MARK} {json.dumps(data)} -->"]
     return "\n".join(lines) + "\n"
 
 
@@ -954,6 +1053,7 @@ class PrometheusTransportAgent(PrometheusAgent):
         report_ref = await self._upload(
             context, event_queue, path=report_path, mime_type="text/markdown",
             description="OpenMC run report: k-eff, settings, tallies",
+            metadata={"openmc_run": json.dumps({k: v for k, v in summary.items() if k != "tallies"})},
         )
 
         if result.get("keff") is not None:
@@ -1161,13 +1261,14 @@ class PrometheusTransportAgent(PrometheusAgent):
         run = await self.run_worker(worker, context, event_queue)
         result = run["result"] or {}
         output = (run["stderr_tail"] or run["stdout_tail"])[-1500:]
-        validation: dict[str, Any] = {"checks": [], "materials": [], "settings": {}, "plots": []}
+        validation: dict[str, Any] = {"checks": [], "materials": [], "settings": {}, "plots": [],
+                                      "tallies": [], "warnings": [], "openmc_version": ""}
         if run["outcome"] != "finished":
             what = run["outcome"].replace("_", " ")
             validation["checks"] = [check("validation", False, f"Validation {what} after {run['elapsed_s']} s.")]
         elif result.get("status") == "success":
             validation.update({k: result.get(k) or validation[k] for k in validation})
-            validation["checks"] = [check("script runs", True, "The script builds and exports the model.")]
+            validation["checks"] = [check("script runs", True, "Model construction and XML export succeeded.")]
             validation["checks"] += result.get("checks") or []
         elif result.get("stage") == "script":
             validation["checks"] = [check("script runs", False, str(result.get("error")))]
@@ -1186,6 +1287,7 @@ class PrometheusTransportAgent(PrometheusAgent):
         document: tuple[str, dict[str, Any] | str] | None = None,
     ) -> dict[str, Any]:
         usage: Counter = Counter()
+        started = time.monotonic()
 
         async def status(message: str) -> None:
             await self.send_status_update(context=context, event_queue=event_queue, message=message)
@@ -1212,7 +1314,8 @@ class PrometheusTransportAgent(PrometheusAgent):
                 problem = script_problem(script)
                 if problem:
                     validation = {"checks": [check("script runs", False, problem)],
-                                  "materials": [], "settings": {}, "plots": []}
+                                  "materials": [], "settings": {}, "plots": [],
+                                  "tallies": [], "warnings": [], "openmc_version": ""}
                 else:
                     await status("Checking the model: nuclear data, overlaps, lost particles…")
                     async with self.run_queue.slot(self._user(), on_wait):
@@ -1224,7 +1327,8 @@ class PrometheusTransportAgent(PrometheusAgent):
                 if not failed:
                     break
             return await self._report_build(
-                spec, script, validation, failed, attempts, usage, workdir, context, event_queue
+                spec, script, validation, failed, attempts, usage, workdir, context, event_queue,
+                time.monotonic() - started, input_label(document[0] if document else None, intent),
             )
         finally:
             if root:
@@ -1241,8 +1345,10 @@ class PrometheusTransportAgent(PrometheusAgent):
         workdir: Path | None,
         context: RequestContext,
         event_queue: EventQueue,
+        seconds: float | None = None,
+        source: str = "",
     ) -> dict[str, Any]:
-        """Upload the model, its spec, the validation and the plots; write the reply."""
+        """Upload the model, its report and any overlap plots; write the reply."""
         valid = not failed
         out = Path(tempfile.mkdtemp(prefix="openmc-build-"))
         try:
@@ -1255,11 +1361,13 @@ class PrometheusTransportAgent(PrometheusAgent):
             )
             report_path = out / "model_report.md"
             report_path.write_text(model_report(
-                spec, validation.get("checks") or [], valid, len(attempts), dict(usage)
+                spec, validation, valid, len(attempts), dict(usage), seconds, source
             ))
             report_ref = await self._upload(
                 context, event_queue, path=report_path, mime_type="text/markdown",
-                description=f"Model report: {spec['title']}: requirements, assumptions, checks",
+                description=f"Model report: {spec['title']}: assumptions, choices, checks",
+                # The structured spec: every requirement and its provenance, for tools.
+                metadata={"openmc_spec": json.dumps(spec)},
             )
             plot_ids = []
             for name in validation.get("plots") or []:
@@ -1277,7 +1385,8 @@ class PrometheusTransportAgent(PrometheusAgent):
 
 
         assumptions = assumption_lines(spec)
-        concerns = [c for c in spec.get("concerns") or [] if c]
+        limitations = [c for c in (spec.get("limitations") or spec.get("concerns") or []) if c]
+        warnings_ = [w for w in (spec.get("warnings") or []) if w] + list(validation.get("warnings") or [])
         ids = {
             "script_artifact_id": script_ref.artifact_id,
             "report_artifact_id": report_ref.artifact_id,
@@ -1289,7 +1398,8 @@ class PrometheusTransportAgent(PrometheusAgent):
             "title": spec["title"],
             "run_mode": spec["run_mode"],
             "assumptions": assumptions,
-            "concerns": concerns,
+            "limitations": limitations,
+            "warnings": warnings_,
             "checks": [{"name": c["name"], "passed": c["passed"]} for c in validation.get("checks") or []],
             "attempts": len(attempts),
             "llm_tokens": usage.get("total_tokens"),
@@ -1307,20 +1417,31 @@ class PrometheusTransportAgent(PrometheusAgent):
                 **details,
             }
         n = len(validation["checks"])
-        message = f'Built "{spec["title"]}": {spec["summary"]} All {n} automated checks passed'
-        message += f" (after {len(attempts)} attempts)." if len(attempts) > 1 else "."
+        built_from = re.sub(r"^\*\*(\w+):\*\* ", lambda m: f"{m.group(1).lower()} ", source) if source else ""
+        parts = [f'Built "{spec["title"]}"' + (f" from the {built_from}" if built_from else "") + "."]
+        parts.append(f"All {n} automated checks passed"
+                     + (f" (after {len(attempts)} attempts)." if len(attempts) > 1 else "."))
+        parts.append(spec["summary"])
+        tallies = validation.get("tallies") or []
+        if tallies:
+            parts.append("Tallies: " + "; ".join(
+                f"{t['name']} ({', '.join(t.get('filters') or [])})" for t in tallies) + ".")
         if assumptions:
-            message += " Assumptions for the user to review: " + "; ".join(assumptions) + "."
-        if concerns:
-            message += " Concerns: " + " ".join(concerns)
-        message += (
-            " Show the user the assumptions (they are also in the model report)."
+            parts.append("Assumed (show these to the user): " + "; ".join(assumptions) + ".")
+        if warnings_:
+            parts.append("Warnings: " + " ".join(warnings_))
+        if limitations:
+            parts.append("Main limitations: " + " ".join(limitations[:2]))
+        parts.append(
+            "The model report has the material conversions, the agent's settings and the checks."
+            " Keep the reply to the user short and don't list the artifacts: the chat shows them."
             " To show the model, call transport_plot_geometry with script_artifact_id."
             " Run it only when the user asks: then call transport_run_openmc with"
             " script_artifact_id (and particles/batches if the user gave them)."
             " The build is complete: report it to the user. Do not run or plot it until"
             " the user asks."
         )
+        message = " ".join(parts)
         return {"status": "success", "message": message, **details}
 
     async def _upload(
@@ -1331,17 +1452,31 @@ class PrometheusTransportAgent(PrometheusAgent):
         path: Path,
         description: str,
         mime_type: str,
+        metadata: dict[str, Any] | None = None,
     ) -> Any:
-        return await self.send_deeplynx_artifact(
-            context=context,
-            event_queue=event_queue,
-            file_path=path,
-            name=path.name,
-            description=description,
-            storage_config=ConnectionConfig.from_env(),
-            mime_type=mime_type,
-            tags=["openmc"],
-        )
+        """Upload a file as an artifact. Metadata is stored with it (not shown in the
+        chat); values must be flat, as DeepLynx allows little JSON nesting. If the
+        metadata is refused, the file is uploaded without it rather than lost."""
+        async def send(meta: dict[str, Any] | None) -> Any:
+            return await self.send_deeplynx_artifact(
+                context=context,
+                event_queue=event_queue,
+                file_path=path,
+                name=path.name,
+                description=description,
+                storage_config=ConnectionConfig.from_env(),
+                mime_type=mime_type,
+                tags=["openmc"],
+                metadata=meta,
+            )
+
+        if not metadata:
+            return await send(None)
+        try:
+            return await send(metadata)
+        except Exception as exc:  # e.g. DeepLynx refusing the metadata's structure
+            logger.warning("Upload of %s with metadata failed (%s); retrying without it.", path.name, exc)
+            return await send(None)
 
 
 if __name__ == "__main__":
