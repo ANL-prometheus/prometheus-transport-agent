@@ -16,6 +16,8 @@
   U-236 by OpenMC's correlation. If the spec says only U-235 and U-238, convert
   wt% to atom fractions with `openmc.data.atomic_mass` and use `add_nuclide`.
 - Use one percent type (`"ao"` or `"wo"`) within a material.
+- Natural elements (e.g. "natural zirconium") with `add_element`; an enrichment
+  given only as wt% U-235 with `add_element("U", 1.0, enrichment=x)`.
 - Light water needs `add_s_alpha_beta("c_H_in_H2O")`; graphite `c_Graphite`;
   heavy water `c_D_in_D2O`; polyethylene `c_H_in_CH2`; ZrH `c_H_in_ZrH`.
 - Boron in water by ppm (mass): build water and boron as separate materials and
@@ -40,6 +42,8 @@
 - Lattices: `openmc.RectLattice` with `pitch`, `lower_left`, a 2D array of
   universes (row 0 is the top row, at the largest y) and `outer`. Pin universes are
   unbounded outside their last cylinder.
+- A lattice given as a map of letters (one per pin) has its first row at the top
+  (+y), like `RectLattice.universes`; each letter names a universe.
 - Pin cells, assemblies and cores are 2D (infinite in z: no z planes, every cell
   unbounded in z) unless the spec gives a height or axial features. A reflector or
   vacuum boundary then applies radially only.
@@ -72,6 +76,8 @@
   34x34 or more). A "fine" map has a few hundred bins per side (e.g. 300x300); it
   looks smooth but needs more particles. For a thermal flux map, add a one-bin
   `EnergyFilter([0.0, 0.625])`. Name it e.g. "thermal flux map".
+- In a 3D geometry (e.g. a sphere), a 2D flux map is a mesh one bin thick in z
+  through the plane of interest (e.g. z from -1 to 1 cm), about 200x200 bins.
 - For an energy spectrum: a `flux` tally with
   `openmc.EnergyFilter.from_group_structure("CCFE-709")` (a fine structure, so
   the plot is a smooth curve), plus a one-bin `CellFilter` or `MaterialFilter`
