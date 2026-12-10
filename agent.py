@@ -33,6 +33,7 @@ to the background (declare_long_running) so the chat isn't held up.
 """
 
 import asyncio
+import difflib
 import json
 import logging
 import os
@@ -69,6 +70,7 @@ PLOT_SKILL = "transport_plot_geometry"
 RESULTS_SKILL = "transport_plot_results"
 BUILD_SKILL = "transport_build_model"
 VALIDATE_SKILL = "transport_validate_model"
+REPAIR_SKILL = "transport_repair_model"
 PLOT_TIMEOUT_S = 60.0
 PROGRESS_INTERVAL_S = 5.0
 QUEUE_POLL_S = 1.0
@@ -79,6 +81,7 @@ PROMPTS = Path(__file__).with_name("prompts")
 EXAMPLES = Path(__file__).with_name("examples")
 MAX_INTENT_CHARS = 20_000
 MAX_BUILD_ATTEMPTS = 3  # scripts written per build: the first plus repairs
+MAX_REPAIR_ATTEMPTS = 3  # repaired scripts written per transport_repair_model call
 VALIDATE_TIMEOUT_S = 180.0
 SPEC_FLAVOR = "medium"  # LLM flavors, mapped to models by LLM_CONFIG_PROFILE
 SCRIPT_FLAVOR = "large"
@@ -109,7 +112,14 @@ FIX_HINTS = {
     "after that.",
     SPEC_CHECK: "Make the materials match the specification exactly: names, densities, elements "
     "and thermal scattering tables, and no extra materials.",
+    # transport_repair_model: what a repair must leave as it was.
+    "materials kept": "Restore the original materials: change only what the failed checks need.",
+    "run settings kept": "Restore the original run mode, particles, batches and inactive batches.",
+    "tallies kept": "Restore the original tallies.",
 }
+# Failed checks whose fix has to change the materials or the run settings.
+MATERIAL_CHECKS = {"nuclear data", "densities", "geometry and test run", SPEC_CHECK}
+SETTINGS_CHECKS = {"run settings"}
 
 
 def fix_hint(c: dict[str, Any]) -> str | None:
@@ -633,6 +643,99 @@ def validation_report(validation: dict[str, Any], title: str, spec_given: bool) 
     return "\n".join(lines) + "\n"
 
 
+def _material_key(m: dict[str, Any]) -> tuple:
+    density = m.get("density_g_cm3")
+    return (round(density, 6) if density else None, tuple(m.get("elements") or []),
+            tuple(m.get("s_alpha_beta") or []))
+
+
+def kept_checks(
+    before: dict[str, Any], after: dict[str, Any], fixed: set[str]
+) -> list[dict[str, Any]]:
+    """What a repair must leave as it was, compared between the validator's
+    descriptions of the original and the repaired model. Materials and run
+    settings may change only when a failed check was about them. Empty when the
+    original never ran, as there is nothing to compare with."""
+    if not (before.get("materials") or before.get("settings")):
+        return []
+    checks = []
+    if not fixed & MATERIAL_CHECKS:
+        old = {(m.get("name") or "").casefold(): m for m in before.get("materials") or []}
+        new = {(m.get("name") or "").casefold(): m for m in after.get("materials") or []}
+        changed = sorted(
+            [f'"{old[k].get("name")}" removed' for k in old.keys() - new.keys()]
+            + [f'"{new[k].get("name")}" added' for k in new.keys() - old.keys()]
+            + [f'"{new[k].get("name")}" changed' for k in old.keys() & new.keys()
+               if _material_key(old[k]) != _material_key(new[k])]
+        )
+        checks.append(check("materials kept", not changed,
+                            "; ".join(changed) + "." if changed else
+                            "Material names, densities, elements and thermal scattering are as in the original."))
+    if not fixed & SETTINGS_CHECKS:
+        keys = ("run_mode", "particles", "batches", "inactive")
+        old_s, new_s = before.get("settings") or {}, after.get("settings") or {}
+        changed = [f"{k} {old_s.get(k)} → {new_s.get(k)}" for k in keys if old_s.get(k) != new_s.get(k)]
+        checks.append(check("run settings kept", not changed,
+                            "Changed: " + ", ".join(changed) + "." if changed else
+                            "Run mode, particles, batches and inactive batches are as in the original."))
+    old_t, new_t = before.get("tallies") or [], after.get("tallies") or []
+    checks.append(check("tallies kept", old_t == new_t,
+                        "The tallies are as in the original." if old_t == new_t else
+                        f"The original had {len(old_t)} tallies ({', '.join(t['name'] for t in old_t) or 'none'}); "
+                        f"the repair has {len(new_t)} ({', '.join(t['name'] for t in new_t) or 'none'})."))
+    return checks
+
+
+def repair_report(
+    title: str,
+    failed_before: list[dict[str, Any]],
+    validation: dict[str, Any],
+    kept: list[dict[str, Any]],
+    diff: str,
+    attempts: int,
+    usage: dict,
+    spec_given: bool,
+    rejected: list[list[dict[str, Any]]] | None = None,
+) -> str:
+    """transport_repair_model's report: what failed, the diff, what was kept, any
+    rejected attempts, and the checks of the repaired model."""
+    checks = validation.get("checks") or []
+    failed = [c for c in checks + kept if not c["passed"]]
+    total = len(checks) + len(kept)
+    status = (f"Repaired: all {total} checks pass" + (f" (after {attempts} attempts)" if attempts > 1 else "")
+              if not failed else f"{len(failed)} of {total} checks still fail: the repaired model is NOT valid")
+    lines = [f"# Model repair: {title}", "", f"**{status}.**", "", "## What failed originally", ""]
+    lines += [f"- **{c['name']}**: {c['detail']}" for c in failed_before]
+    lines += ["", "## What changed", ""]
+    lines += ["```diff", diff.rstrip("\n"), "```"] if diff else ["The repair changed nothing."]
+    lines += ["", "## What was kept", ""]
+    if kept:
+        for c in kept:
+            lines.append(f"- {'✓' if c['passed'] else '✗'} **{c['name']}**: {c['detail']}")
+            if not c["passed"] and fix_hint(c):
+                lines.append(f"  - Suggested fix: {fix_hint(c)}")
+        fixed = {c["name"] for c in failed_before}
+        for what, about in (("materials", fixed & MATERIAL_CHECKS), ("run settings", fixed & SETTINGS_CHECKS)):
+            if about:
+                lines.append(f"- The {what} could change: the failed {', '.join(sorted(about))} check "
+                             "was about them.")
+    else:
+        lines.append("The original script didn't run, so there was nothing to compare the repair with.")
+    if rejected:
+        lines += ["", "## Rejected attempts", ""]
+        lines += [f"- Attempt {i}: " + "; ".join(f"{c['name']}: {str(c['detail'])[:200]}" for c in failed)
+                  for i, failed in enumerate(rejected, 1)]
+    if checks:
+        lines += checks_section(checks, with_spec=spec_given, with_fixes=True)
+    meta = [f"{attempts} attempt{'s' if attempts != 1 else ''}"]
+    if usage.get("total_tokens"):
+        meta.append(f"{usage['total_tokens']:,} LLM tokens")
+    if validation.get("openmc_version"):
+        meta.append(f"OpenMC {validation['openmc_version']}")
+    lines += ["", f"<sub>Execution: {', '.join(meta)}.</sub>"]
+    return "\n".join(lines) + "\n"
+
+
 def model_report(
     spec: dict[str, Any],
     validation: dict[str, Any],
@@ -858,6 +961,8 @@ class PrometheusTransportAgent(PrometheusAgent):
             return await self._build(params, context, event_queue)
         if skill == VALIDATE_SKILL:
             return await self._validate(params, context, event_queue)
+        if skill == REPAIR_SKILL:
+            return await self._repair(params, context, event_queue)
         if skill != RUN_SKILL:
             return {"status": "error", "error": f"Unknown skill: {skill}"}
 
@@ -1554,7 +1659,8 @@ class PrometheusTransportAgent(PrometheusAgent):
                 "error": (
                     f'The model "{spec["title"]}" did not pass its automated checks after {len(attempts)} '
                     f"attempt(s), so it is NOT valid: {reasons} Don't run it as is: tell the user "
-                    "what failed and ask how to proceed (e.g. a clearer or simpler request)."
+                    "what failed and ask how to proceed: e.g. transport_repair_model with "
+                    "script_artifact_id and spec_artifact_id, or a clearer or simpler request."
                 ),
                 **details,
             }
@@ -1679,8 +1785,10 @@ class PrometheusTransportAgent(PrometheusAgent):
             )
             message = (
                 f"{len(failed)} of {len(checks)} automated checks failed, so the model is NOT "
-                f"valid. {reasons} Tell the user which checks failed and the suggested fixes. "
-                "Don't run the model unless the user decides to."
+                f"valid. {reasons} Tell the user which checks failed and the suggested fixes, and "
+                "offer to repair it with transport_repair_model (same script_artifact_id and "
+                "spec_artifact_id; it uses the agent's LLM). Don't run the model unless the user "
+                "decides to."
             )
         else:
             message = (
@@ -1724,6 +1832,202 @@ class PrometheusTransportAgent(PrometheusAgent):
                 )
                 ids.append(ref.artifact_id)
         return ids
+
+    # --- transport_repair_model -----------------------------------------------------
+
+    async def _repair(
+        self, params: dict[str, Any], context: RequestContext, event_queue: EventQueue
+    ) -> dict[str, Any]:
+        """transport_repair_model: check a script, then have the agent's LLM fix what
+        failed, checking each repair, up to MAX_REPAIR_ATTEMPTS. The result is a new
+        script; the original is never changed."""
+        script, problem = await self._script_from(params, context)
+        if problem:
+            return {"status": "error", "error": problem}
+        instructions = params.get("instructions") or ""
+        if not isinstance(instructions, str) or len(instructions) > MAX_INTENT_CHARS:
+            return {"status": "error", "error": f"instructions must be text of at most {MAX_INTENT_CHARS} characters"}
+        spec = None
+        if params.get("spec_artifact_id"):
+            spec, problem = await self._spec_from(params, context)
+            if problem:
+                return {"status": "error", "error": problem}
+        go_background = self._backgrounder(context, event_queue)
+        return await self._hand_off(
+            self._repair_model(script, spec, instructions.strip(), context, event_queue, go_background),
+            go_background, "Repairing the model; the result will follow.",
+        )
+
+    async def _repair_model(
+        self,
+        script: str,
+        spec: dict[str, Any] | None,
+        instructions: str,
+        context: RequestContext,
+        event_queue: EventQueue,
+        go_background: Callable[[str], Awaitable[None]],
+    ) -> dict[str, Any]:
+        usage: Counter = Counter()
+
+        async def status(message: str) -> None:
+            await self.send_status_update(context=context, event_queue=event_queue, message=message)
+
+        async def on_wait(ahead: int) -> None:
+            await go_background(f"Waiting for a free OpenMC slot to check the model: {ahead} run(s) ahead.")
+
+        await status("Checking the model before repairing it…")
+        before, root, _ = await self._check_model(script, spec, context, event_queue, on_wait)
+        if root:
+            shutil.rmtree(root, ignore_errors=True)
+        failed_before = [c for c in before["checks"] if not c["passed"]]
+        if not failed_before:
+            return {
+                "status": "success",
+                "message": f"All {len(before['checks'])} automated checks already pass, so there is "
+                "nothing to repair and no new script. To see the checks, use transport_validate_model.",
+                "valid": True,
+                "attempts": 0,
+                "checks_before": [{"name": c["name"], "passed": c["passed"]} for c in before["checks"]],
+            }
+
+        current, failed, kept = script, failed_before, []
+        validation: dict[str, Any] = before
+        attempts = 0
+        rejected: list[list[dict[str, Any]]] = []  # each failed attempt's failures
+        root = workdir = None
+        try:
+            for attempts in range(1, MAX_REPAIR_ATTEMPTS + 1):
+                await status(f"Repairing the script (attempt {attempts} of {MAX_REPAIR_ATTEMPTS})…")
+                current = await self._fix_script(context, current, failed, spec, instructions, usage)
+                if root:
+                    shutil.rmtree(root, ignore_errors=True)
+                    root = workdir = None
+                await status("Checking the repaired model: nuclear data, overlaps, lost particles…")
+                validation, root, workdir = await self._check_model(
+                    current, spec, context, event_queue, on_wait, review_plots=True
+                )
+                kept = kept_checks(before, validation, {c["name"] for c in failed_before})
+                failed = [c for c in validation["checks"] + kept if not c["passed"]]
+                if not failed:
+                    break
+                rejected.append(failed)
+            if failed:
+                rejected.pop()  # the last attempt's failures are the result's, not a rejection
+            return await self._report_repair(
+                script, current, failed_before, validation, kept, failed, attempts, usage, spec,
+                workdir, context, event_queue, rejected,
+            )
+        finally:
+            if root:
+                shutil.rmtree(root, ignore_errors=True)
+
+    async def _fix_script(
+        self,
+        context: RequestContext,
+        script: str,
+        failed: list[dict[str, Any]],
+        spec: dict[str, Any] | None,
+        instructions: str,
+        usage: Counter,
+    ) -> str:
+        """The script with its failed checks fixed, by the agent's LLM."""
+        system = (
+            read_text(PROMPTS / "repair_script.md")
+            + "\n\n# OpenMC conventions\n\n"
+            + read_text(PROMPTS / "openmc_model_guide.md")
+        )
+        body = script if script.endswith("\n") else script + "\n"
+        request = f"Script:\n```python\n{body}```\n\nIt failed these checks:\n{failure_lines(failed)}"
+        if spec:
+            request += f"\n\nThe model's specification:\n```yaml\n{spec_yaml(spec)}```"
+        if instructions:
+            request += f"\n\nThe user's instructions:\n{instructions}"
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": request}]
+        text, used = await self._ask_llm(context, messages, SCRIPT_FLAVOR)
+        usage.update({k: v for k, v in used.items() if isinstance(v, int)})
+        return extract_python(text)
+
+    async def _report_repair(
+        self,
+        original: str,
+        repaired: str,
+        failed_before: list[dict[str, Any]],
+        validation: dict[str, Any],
+        kept: list[dict[str, Any]],
+        failed: list[dict[str, Any]],
+        attempts: int,
+        usage: Counter,
+        spec: dict[str, Any] | None,
+        workdir: Path | None,
+        context: RequestContext,
+        event_queue: EventQueue,
+        rejected: list[list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Upload the repaired script (a new artifact), the repair report and the
+        slices; write the reply. A repair that still fails is never called valid."""
+        valid = not failed
+        title = spec["title"] if spec else "OpenMC model"
+        diff = "".join(difflib.unified_diff(
+            original.splitlines(keepends=True), repaired.splitlines(keepends=True),
+            "original model.py", "repaired model.py",
+        ))
+        out = Path(tempfile.mkdtemp(prefix="openmc-repair-"))
+        try:
+            script_path = out / "model.py"
+            script_path.write_text(repaired)
+            script_ref = await self._upload(
+                context, event_queue, path=script_path, mime_type="text/x-python",
+                description=f"Repaired OpenMC model script: {title}"
+                + ("" if valid else " (did NOT pass its checks)"),
+            )
+            report_path = out / "repair_report.md"
+            report_path.write_text(repair_report(
+                title, failed_before, validation, kept, diff, attempts, dict(usage), spec is not None,
+                rejected,
+            ))
+            report_ref = await self._upload(
+                context, event_queue, path=report_path, mime_type="text/markdown",
+                description=f"Repair report: {title}: what failed, the changes, the checks",
+            )
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+        plot_ids = await self._upload_plots(validation, workdir, title, context, event_queue)
+
+        details: dict[str, Any] = {
+            "valid": valid,
+            "attempts": attempts,
+            "llm_tokens": usage.get("total_tokens"),
+            "checks_before": [{"name": c["name"], "passed": False} for c in failed_before],
+            "checks": [{"name": c["name"], "passed": c["passed"]}
+                       for c in (validation.get("checks") or []) + kept],
+            "script_artifact_id": script_ref.artifact_id,
+            "report_artifact_id": report_ref.artifact_id,
+        }
+        if plot_ids:
+            details["geometry_plot_artifact_ids"] = plot_ids
+        if not valid:
+            reasons = " ".join(f"{c['name']}: {str(c['detail'])[:400]}" for c in failed)
+            return {
+                "status": "error",
+                "error": (
+                    f"The repair did not pass every check after {attempts} attempt(s), so the repaired "
+                    f"model is NOT valid: {reasons} Don't run it. Tell the user what still fails: they "
+                    "can fix it by hand, give instructions for another repair, or rebuild the model."
+                ),
+                **details,
+            }
+        notes = [n.strip() for n in re.findall(r"#\s*REPAIRED:\s*([^#\n]+)", repaired)]
+        total = len(details["checks"])
+        message = (
+            f"Repaired the model: all {total} checks pass"
+            + (f" (after {attempts} attempts)" if attempts > 1 else "")
+            + f". Fixed: {', '.join(c['name'] for c in failed_before)}. "
+            + (f"Changes: {'; '.join(notes)}. " if notes else "")
+            + "The repaired script is a NEW artifact: use this script_artifact_id from now on (the "
+            "original is unchanged). The repair report has the diff. Keep the reply short and don't "
+            "list the artifacts. Run it only when the user asks."
+        )
+        return {"status": "success", "message": message, **details}
 
     async def _upload(
         self,

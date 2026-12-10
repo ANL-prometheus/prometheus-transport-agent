@@ -951,3 +951,75 @@ async def test_validate_refuses_a_file_that_is_not_a_spec(agent, monkeypatch, tm
     result = await validate(agent, context, event_queue, spec_artifact_id="art-9", script=PINCELL)
 
     assert result["status"] == "error" and "not a model specification" in result["error"]
+
+
+# --- transport_repair_model: the fake validator and a fake LLM ---------------------------
+
+
+async def repair(agent, context, event_queue, **params):
+    return await agent._execute({"skill_id": "transport_repair_model", **params}, context, event_queue)
+
+
+async def test_repair_leaves_a_valid_model_alone(agent, llm, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+
+    result = await repair(agent, context, event_queue, script="# GOOD\nmodel.export_to_model_xml()\n")
+
+    assert result["status"] == "success" and result["attempts"] == 0
+    assert "nothing to repair" in result["message"]
+    assert llm.requests == [] and agent.uploads == []  # no tokens spent, no new script
+
+
+async def test_repair_fixes_an_overlap_in_a_new_script(agent, llm, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [script_reply("GOOD  # REPAIRED: fuel overlapped the gap")]
+
+    result = await repair(agent, context, event_queue, script="# OVERLAP\nmodel.export_to_model_xml()\n",
+                          instructions="The fuel radius is 0.4096 cm.")
+
+    assert result["status"] == "success" and result["valid"] and result["attempts"] == 1, result
+    prompt = llm.requests[0]["messages"][1]["content"]
+    assert "overlaps: Overlapping cells detected: 2, 1 (suggested fix:" in prompt
+    assert "The fuel radius is 0.4096 cm." in prompt
+    script, report = agent.uploads[:2]  # the repaired script is new; the original isn't re-uploaded
+    assert script["data"].decode().startswith("# GOOD  # REPAIRED:")
+    assert result["script_artifact_id"] == "art-1" and "Changes: fuel overlapped the gap" in result["message"]
+    text = report["data"].decode()
+    assert "-# OVERLAP" in text and "+# GOOD  # REPAIRED: fuel overlapped the gap" in text
+    assert "✓ **materials kept**" in text and "✓ **tallies kept**" in text
+    assert len(result["geometry_plot_artifact_ids"]) == 2
+
+
+async def test_repair_that_changes_the_materials_is_never_valid(
+    agent, llm, monkeypatch, tmp_path, context, event_queue
+):
+    # The fix for an overlap must not touch the materials: LOW_DENSITY halves the fuel density.
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [script_reply("LOW_DENSITY")] * agent_module.MAX_REPAIR_ATTEMPTS
+
+    result = await repair(agent, context, event_queue, script="# OVERLAP\nmodel.export_to_model_xml()\n")
+
+    assert result["status"] == "error" and result["valid"] is False
+    assert result["attempts"] == agent_module.MAX_REPAIR_ATTEMPTS
+    assert "NOT valid" in result["error"] and '"UO2 fuel" changed' in result["error"]
+    assert "materials kept" in llm.requests[1]["messages"][1]["content"]  # told to restore them
+    report = agent.uploads[1]["data"].decode()
+    assert "## Rejected attempts" in report and '- Attempt 2: materials kept: "UO2 fuel" changed' in report
+    assert "did NOT pass its checks" in agent.uploads[0]["description"]
+
+
+async def test_repair_follows_and_checks_a_spec(agent, llm, monkeypatch, tmp_path, context, event_queue):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    spec_file = tmp_path / "model_spec.yaml"
+    spec_file.write_text(agent_module.spec_yaml(SPEC))
+    await attach(agent, monkeypatch, spec_file)
+    llm.replies = [script_reply("GOOD")]
+
+    result = await repair(agent, context, event_queue, spec_artifact_id="art-9",
+                          script="# LOW_DENSITY\nmodel.export_to_model_xml()\n")
+
+    assert result["status"] == "success" and result["valid"], result
+    assert "The model's specification:\n```yaml\ntitle: PWR pin cell" in llm.requests[0]["messages"][1]["content"]
+    assert {"name": agent_module.SPEC_CHECK, "passed": True} in result["checks"]
+    # The materials had to change to match the spec, so they aren't held to the original.
+    assert "materials kept" not in [c["name"] for c in result["checks"]]

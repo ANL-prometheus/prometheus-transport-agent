@@ -39,6 +39,12 @@ the statepoint (download), the script that ran, and a run report (Markdown)
   to check a built model again. Given a build's `spec_artifact_id`, it also compares
   the materials with the spec. It returns `validation_report.md`, with a suggested fix
   for each failed check, and x-y and x-z slices (overlaps in red).
+- **`transport_repair_model`** fixes a script that fails those checks: the agent's LLM
+  (`prompts/repair_script.md`) makes the smallest change for each failure, marked
+  `# REPAIRED:`, and the result is checked again, up to 3 attempts. The materials, run
+  settings and tallies must stay as they were unless a failed check was about them.
+  It returns a new script (the original is untouched) and `repair_report.md` with the
+  diff.
 - **A second skill, `transport_plot_geometry`**, plots an x-y, x-z or y-z slice of a
   model (optionally zoomed or moved) from a script or a previous run's script
   artifact. It builds the model without running transport.

@@ -1,6 +1,6 @@
 {
   "name": "Prometheus Transport Agent",
-  "description": "Builds OpenMC Monte Carlo models from a design description (listing every assumption), checks models for errors (overlaps, lost particles, nuclear data, model vs specification), runs them, and returns k-eff with its statistical uncertainty, tallies and plots.",
+  "description": "Builds OpenMC Monte Carlo models from a design description (listing every assumption), checks models for errors (overlaps, lost particles, nuclear data, model vs specification) and repairs them, runs them, and returns k-eff with its statistical uncertainty, tallies and plots.",
   "version": "0.1.0",
   "capabilities": {
     "streaming": true,
@@ -41,7 +41,7 @@
       "id": "transport_validate_model",
       "name": "Validate OpenMC Model",
       "description": "Check an OpenMC model for errors without running transport: every nuclide is in the nuclear data, every material has a density, the run settings are complete, no cells overlap and no region is left without a cell (lost particles), a short test run completes, and, given the model's specification, the materials match it. Returns a validation report with a suggested fix for each failed check, and x-y and x-z geometry slices with any overlaps in red. Uses no LLM; takes about a minute.",
-      "usage_notes": "Use when the user asks to check, validate or verify a model, and when a script was written or changed outside transport_build_model (e.g. the user's own script or an edited one), before running it. transport_build_model already runs these checks, so don't call this right after a build unless the user asks. Pass the script_artifact_id (or a complete script); for a model built by transport_build_model, also pass its spec_artifact_id, to compare the materials with the specification. The result says whether the model is valid. If any check failed, the model is NOT valid: tell the user which checks failed and the suggested fixes, and don't run the model unless the user decides to. Never describe a model with a failed check as valid. The checks don't validate physical accuracy, and they don't compare the geometry with a design.",
+      "usage_notes": "Use when the user asks to check, validate or verify a model, and when a script was written or changed outside transport_build_model (e.g. the user's own script or an edited one), before running it. transport_build_model already runs these checks, so don't call this right after a build unless the user asks. Pass the script_artifact_id (or a complete script); for a model built by transport_build_model, also pass its spec_artifact_id, to compare the materials with the specification. The result says whether the model is valid. If any check failed, the model is NOT valid: tell the user which checks failed and the suggested fixes, offer to repair it with transport_repair_model, and don't run the model unless the user decides to. Never describe a model with a failed check as valid. The checks don't validate physical accuracy, and they don't compare the geometry with a design.",
       "requires_approval": false,
       "expected_duration_seconds": 60,
       "output_format": "JSON with keys: status, message, valid, checks (name, passed, detail), report_artifact_id, and geometry_plot_artifact_ids (x-y and x-z slices, overlaps in red; absent when the nuclear data or density checks failed)",
@@ -61,6 +61,38 @@
             "type": "string",
             "x_artifact_ref": "single",
             "description": "Optional: the model specification (model_spec.yaml) from the transport_build_model result that built this model. The model's materials are then compared with it."
+          }
+        }
+      }
+    },
+    {
+      "id": "transport_repair_model",
+      "name": "Repair OpenMC Model",
+      "description": "Fix an OpenMC model that fails its automated checks (e.g. overlapping cells, lost particles, incomplete run settings, materials that don't match the specification). Checks the script, has the agent's LLM make the smallest change that fixes each failure, and checks the result again, up to 3 attempts. Returns a NEW script artifact (the original is unchanged) and a repair report with the diff, what was kept unchanged and the checks, plus x-y and x-z geometry slices.",
+      "usage_notes": "Use only when the user asks to fix or repair a model, e.g. after transport_validate_model or transport_build_model reported it NOT valid; never repair on your own initiative. Pass the script_artifact_id (or a complete script), and for a model built by transport_build_model its spec_artifact_id too. Put what the user says about how to fix it in instructions (e.g. 'the fuel radius is 0.4096 cm'). If the model already passes every check, nothing is repaired. On success, use the NEW script_artifact_id from the result for any later run, plot or check. If the result says the repaired model is still NOT valid, tell the user what still fails and don't run it. Uses the agent's LLM (AskSage tokens); takes one to a few minutes and may continue in the background.",
+      "requires_approval": false,
+      "expected_duration_seconds": 120,
+      "output_format": "JSON with keys: status, message (or error), valid, attempts, llm_tokens, checks_before, checks, script_artifact_id (the repaired script), report_artifact_id, geometry_plot_artifact_ids",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "script_artifact_id": {
+            "type": "string",
+            "x_artifact_ref": "single",
+            "description": "The script artifact (model.py) of the model to repair."
+          },
+          "script": {
+            "type": "string",
+            "description": "A complete OpenMC Python script to repair, if there is no script artifact."
+          },
+          "spec_artifact_id": {
+            "type": "string",
+            "x_artifact_ref": "single",
+            "description": "Optional: the model specification (model_spec.yaml) from the transport_build_model result that built this model. The repair follows it, and the materials are checked against it."
+          },
+          "instructions": {
+            "type": "string",
+            "description": "Optional: the user's own words on how the model should be fixed, verbatim."
           }
         }
       }
