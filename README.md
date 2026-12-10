@@ -34,6 +34,11 @@ the statepoint (download), the script that ran, and a run report (Markdown)
 - **`transport_build_model`** turns a description of the design into a checked
   model (see "Building models" below). The orchestrator then runs it with
   `transport_run_openmc` and the model's `script_artifact_id`.
+- **`transport_validate_model`** runs the same automated checks on any script (or
+  `script_artifact_id`), without an LLM: for a script the user wrote or changed, or
+  to check a built model again. Given a build's `spec_artifact_id`, it also compares
+  the materials with the spec. It returns `validation_report.md`, with a suggested fix
+  for each failed check, and x-y and x-z slices (overlaps in red).
 - **A second skill, `transport_plot_geometry`**, plots an x-y, x-z or y-z slice of a
   model (optionally zoomed or moved) from a script or a previous run's script
   artifact. It builds the model without running transport.
@@ -71,9 +76,10 @@ the statepoint (download), the script that ran, and a run report (Markdown)
    that still fails is returned as an error saying it is not valid, never as a
    valid model.
 
-Artifacts: the script and a model report (`model_report.md`: requirements,
-assumptions with reasons, concerns, checks, token use), plus, only for a model with
-overlaps, x-y and x-z plots with the overlaps in red. A build costs 2–5 LLM calls.
+Artifacts: the script, the spec (`model_spec.yaml`, which `transport_validate_model`
+takes as `spec_artifact_id`) and a model report (`model_report.md`: assumptions with
+reasons, the agent's choices, tallies, limitations, checks, token use), plus, only for
+a model with overlaps, x-y and x-z plots with the overlaps in red. A build costs 2–5 LLM calls.
 The model isn't run until the user asks; `transport_run_openmc` takes its
 `script_artifact_id`, optionally with `particles`, `batches` and `inactive` to
 change the run size without rebuilding.

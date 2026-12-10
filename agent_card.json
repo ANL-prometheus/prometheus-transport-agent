@@ -1,6 +1,6 @@
 {
   "name": "Prometheus Transport Agent",
-  "description": "Builds OpenMC Monte Carlo models from a design description (listing every assumption and running automated checks on the model), runs them, and returns k-eff with its statistical uncertainty, tallies and plots.",
+  "description": "Builds OpenMC Monte Carlo models from a design description (listing every assumption), checks models for errors (overlaps, lost particles, nuclear data, model vs specification), runs them, and returns k-eff with its statistical uncertainty, tallies and plots.",
   "version": "0.1.0",
   "capabilities": {
     "streaming": true,
@@ -10,11 +10,11 @@
     {
       "id": "transport_build_model",
       "name": "Build OpenMC Model",
-      "description": "Build an OpenMC model from a description of the design (e.g. 'a PWR pin cell at 3% enrichment', 'a 17x17 assembly', 'a concrete shield around a 14 MeV source'). Returns the model script, a model report listing every parameter with its source (from the request, or assumed, with a reason) and automated checks (overlaps, lost particles, nuclear data, model vs spec). It does not run transport or plot the model.",
-      "usage_notes": "Use this skill whenever the user describes a design to model, instead of writing an OpenMC script yourself. Tallies named in a build request (e.g. 'include a flux map' or 'a spectrum') are part of the model: they are added as tallies, and that is not a request to run or to plot. After a build, report it to the user and stop; run the model and plot results only in a later turn, when the user asks for a run or a plot. If the user attaches a design specification or document (Markdown, text, JSON or YAML), pass it as document_artifact_id and the user's words as design_intent; the agent turns its engineering description into the model and keeps every value it states. Pass the user's description verbatim as design_intent, including every number they gave; put values the user fixed in earlier turns in parameters. The agent fills gaps with stated assumptions: always show the user the assumptions, limitations and any warnings from the result. The result has a model report (requirements, assumptions with reasons, checks) that the user sees. If the user wants to see or check the model, call transport_plot_geometry with the script_artifact_id. Do not run the model unless the user asked for a run; when they do, call transport_run_openmc with the script_artifact_id. If the result is an error saying the model is NOT valid, do not run it: tell the user which checks failed and ask how to proceed. Building takes one to a few minutes and may continue in the background.",
+      "description": "Build an OpenMC model from a description of the design (e.g. 'a PWR pin cell at 3% enrichment', 'a 17x17 assembly', 'a concrete shield around a 14 MeV source'). Returns the model script, its specification (every parameter with its source: the request, an attached document, or assumed with a reason) and a model report with the assumptions, the agent's choices and the automated checks the model passed (overlaps, lost particles, nuclear data, model vs specification). It does not run transport or plot the model.",
+      "usage_notes": "Use this skill whenever the user describes a design to model, instead of writing an OpenMC script yourself. Tallies named in a build request (e.g. 'include a flux map' or 'a spectrum') are part of the model: they are added as tallies, and that is not a request to run or to plot. After a build, report it to the user and stop; run the model and plot results only in a later turn, when the user asks for a run or a plot. If the user attaches a design specification or document (Markdown, text, JSON or YAML), pass it as document_artifact_id and the user's words as design_intent; the agent turns its engineering description into the model and keeps every value it states. Pass the user's description verbatim as design_intent, including every number they gave; put values the user fixed in earlier turns in parameters. The agent fills gaps with stated assumptions: always show the user the assumptions, limitations and any warnings from the result. The result has a model report (assumptions with reasons, choices, checks) that the user sees. The model has already passed its checks, so don't call transport_validate_model straight after a build. If the user wants to see the model, call transport_plot_geometry with the script_artifact_id; if they want it checked again, call transport_validate_model with the script_artifact_id and spec_artifact_id. Do not run the model unless the user asked for a run; when they do, call transport_run_openmc with the script_artifact_id. If the result is an error saying the model is NOT valid, do not run it: tell the user which checks failed and ask how to proceed. Building takes one to a few minutes and may continue in the background.",
       "requires_approval": false,
       "expected_duration_seconds": 120,
-      "output_format": "JSON with keys: status, message (or error), valid, title, run_mode, assumptions, limitations, warnings, checks, attempts, llm_tokens, script_artifact_id, report_artifact_id, and geometry_plot_artifact_ids (only for a model with overlaps, shown in red)",
+      "output_format": "JSON with keys: status, message (or error), valid, title, run_mode, assumptions, limitations, warnings, checks, attempts, llm_tokens, script_artifact_id, report_artifact_id, spec_artifact_id, and geometry_plot_artifact_ids (only for a model with overlaps, shown in red)",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -35,6 +35,34 @@
         "required": [
           "design_intent"
         ]
+      }
+    },
+    {
+      "id": "transport_validate_model",
+      "name": "Validate OpenMC Model",
+      "description": "Check an OpenMC model for errors without running transport: every nuclide is in the nuclear data, every material has a density, the run settings are complete, no cells overlap and no region is left without a cell (lost particles), a short test run completes, and, given the model's specification, the materials match it. Returns a validation report with a suggested fix for each failed check, and x-y and x-z geometry slices with any overlaps in red. Uses no LLM; takes about a minute.",
+      "usage_notes": "Use when the user asks to check, validate or verify a model, and when a script was written or changed outside transport_build_model (e.g. the user's own script or an edited one), before running it. transport_build_model already runs these checks, so don't call this right after a build unless the user asks. Pass the script_artifact_id (or a complete script); for a model built by transport_build_model, also pass its spec_artifact_id, to compare the materials with the specification. The result says whether the model is valid. If any check failed, the model is NOT valid: tell the user which checks failed and the suggested fixes, and don't run the model unless the user decides to. Never describe a model with a failed check as valid. The checks don't validate physical accuracy, and they don't compare the geometry with a design.",
+      "requires_approval": false,
+      "expected_duration_seconds": 60,
+      "output_format": "JSON with keys: status, message, valid, checks (name, passed, detail), report_artifact_id, and geometry_plot_artifact_ids (x-y and x-z slices, overlaps in red; absent when the nuclear data or density checks failed)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "script_artifact_id": {
+            "type": "string",
+            "x_artifact_ref": "single",
+            "description": "The script artifact (model.py) of a model built or run earlier, to check that model."
+          },
+          "script": {
+            "type": "string",
+            "description": "A complete OpenMC Python script that builds the model and ends with model.export_to_model_xml(), if there is no script artifact to check."
+          },
+          "spec_artifact_id": {
+            "type": "string",
+            "x_artifact_ref": "single",
+            "description": "Optional: the model specification (model_spec.yaml) from the transport_build_model result that built this model. The model's materials are then compared with it."
+          }
+        }
       }
     },
     {
@@ -79,7 +107,7 @@
       "id": "transport_plot_geometry",
       "name": "Plot OpenMC Geometry",
       "description": "Plot a 2D slice (x-y, x-z or y-z) of an OpenMC model's geometry, coloured by material or cell, as a PNG. Builds the model without running transport, so it takes seconds.",
-      "usage_notes": "Use when the user asks to see, inspect or check a model's geometry, before or after running it: the whole model, a side (x-z) view, a zoomed-in region, or a slice at another height. No other skill plots the geometry. To plot a model that was built or run, pass that result's script_artifact_id; otherwise pass a complete OpenMC script as for transport_run_openmc. Leave origin and width out for the whole geometry through its centre; set them (in cm) to zoom or move the slice. Void cells are pale grey and anything outside the geometry is white. The result gives the slice actually drawn.",
+      "usage_notes": "Use when the user asks to see, inspect or check a model's geometry, before or after running it: the whole model, a side (x-z) view, a zoomed-in region, or a slice at another height. transport_validate_model also returns x-y and x-z slices when it checks a model; for any other view, use this skill. To plot a model that was built or run, pass that result's script_artifact_id; otherwise pass a complete OpenMC script as for transport_run_openmc. Leave origin and width out for the whole geometry through its centre; set them (in cm) to zoom or move the slice. Void cells are pale grey and anything outside the geometry is white. The result gives the slice actually drawn.",
       "requires_approval": false,
       "expected_duration_seconds": 15,
       "output_format": "JSON with keys: status, message, basis, origin, width, color_by, plot_artifact_id",
@@ -89,7 +117,7 @@
           "script_artifact_id": {
             "type": "string",
             "x_artifact_ref": "single",
-            "description": "The script artifact (model.py) of a previous transport_run_openmc run, to plot that model."
+            "description": "The script artifact (model.py) of a model built or run earlier, to plot that model."
           },
           "script": {
             "type": "string",

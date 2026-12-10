@@ -364,12 +364,12 @@ model.export_to_model_xml()
 """
 
 
-def validate(tmp_path: Path, script: str) -> dict:
+def validate(tmp_path: Path, script: str, review_plots: bool = False) -> dict:
     (tmp_path / "model.py").write_text(script)
     cwd = os.getcwd()
     os.chdir(tmp_path)
     try:
-        runner.main(tmp_path, validate_only=True)
+        runner.main(tmp_path, validate_only=True, review_plots=review_plots)
     finally:
         os.chdir(cwd)
     result = json.loads((tmp_path / "result.json").read_text())
@@ -394,6 +394,16 @@ def test_the_examples_pass_validation(tmp_path, example):
             "flux spectrum outside the shield", "current through the outer shield surface"]
         assert "709 energy groups" in result["tallies"][0]["filters"][1]
     assert all(m["density_g_cm3"] and m["elements"] for m in result["materials"])
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_a_validation_draws_slices_of_a_good_model_for_review(tmp_path):
+    checks = validate(tmp_path, (EXAMPLES[0].parent / "pincell.py").read_text(), review_plots=True)
+
+    assert all(c["passed"] for name, c in checks.items() if name != "_result")
+    assert checks["_result"]["plots"] == ["geometry_xy.png", "geometry_xz.png"]
+    assert all((tmp_path / name).stat().st_size > 0 for name in checks["_result"]["plots"])
 
 
 @pytest.mark.integration

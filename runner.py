@@ -811,9 +811,10 @@ def describe_tallies(model) -> list[dict]:
     return described
 
 
-def validate(workdir: Path, real_run) -> dict:
+def validate(workdir: Path, real_run, review_plots: bool = False) -> dict:
     """Check the exported model without running it for real. Every check is
-    reported; the agent decides what to do about the failures."""
+    reported; the agent decides what to do about the failures. The x-y and x-z
+    slices are drawn when overlaps are found (the evidence) or with review_plots."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         model = _load_model(workdir)
@@ -844,15 +845,17 @@ def validate(workdir: Path, real_run) -> dict:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         checks.append(_check_plot_overlaps(model))
-    if not checks[-1]["passed"]:
-        # Evidence for the user: the slices with the overlaps in red. A good model
-        # gets no plots; the user asks for those (transport_plot_geometry).
+    overlaps = not checks[-1]["passed"]
+    if review_plots or overlaps:
+        # Overlaps in red: evidence for the user. A build of a good model gets no
+        # plots (transport_plot_geometry draws them on request); a validation does.
+        # The check used these same central slices, so only mark overlaps it found.
         for basis in ("xy", "xz"):
             try:
                 result["plots"].append(plot_geometry(
-                    workdir, basis=basis, filename=f"geometry_{basis}.png", show_overlaps=True
+                    workdir, basis=basis, filename=f"geometry_{basis}.png", show_overlaps=overlaps
                 )["geometry_plot"])
-            except Exception as exc:  # the overlap check already failed; plots are extra
+            except Exception as exc:  # plots are extra: the checks are the result
                 result["plot_error"] = f"{basis}: {type(exc).__name__}: {exc}"
     # Last: it changes the model's settings.
     with warnings.catch_warnings():
@@ -1182,7 +1185,11 @@ def _model_for_plot(workdir: Path):
 
 
 def main(
-    workdir: Path, plot_only: bool = False, plot_results: bool = False, validate_only: bool = False
+    workdir: Path,
+    plot_only: bool = False,
+    plot_results: bool = False,
+    validate_only: bool = False,
+    review_plots: bool = False,
 ) -> int:
     """Run the script and OpenMC. With plot_only, build the model and plot its
     geometry instead; with plot_results, plot a tally from statepoint.h5
@@ -1230,7 +1237,7 @@ def main(
         )
     if validate_only:
         try:
-            return _write(workdir, validate(workdir, real_run))
+            return _write(workdir, validate(workdir, real_run, review_plots))
         except Exception:
             return _error(workdir, "validate", traceback.format_exc(limit=6))
     if plot_only:
@@ -1273,4 +1280,4 @@ if __name__ == "__main__":
     os.chdir(workdir)
     flags = sys.argv[2:]
     sys.exit(main(workdir, plot_only="--plot" in flags, plot_results="--plot-results" in flags,
-                  validate_only="--validate" in flags))
+                  validate_only="--validate" in flags, review_plots="--plots" in flags))

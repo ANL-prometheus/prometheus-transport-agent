@@ -19,7 +19,8 @@ artifacts. It can also build a model from a design intent
 (transport_build_model): the agent's own LLM writes a specification that lists
 every assumption, writes the script from it, and the runner validates the model
 (overlaps, lost particles, nuclear data, spec vs model), repairing it until the
-checks pass or the attempts run out.
+checks pass or the attempts run out. transport_validate_model runs the same checks
+on any script, without an LLM.
 
 The script runs in a separate process (runner.py, in the OpenMC conda env) as an
 unprivileged user, with an environment that holds no platform secrets, in a
@@ -48,6 +49,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+import yaml
 from prometheus_api.agent import EventQueue, PrometheusAgent, PrometheusWorker, RequestContext
 from prometheus_api.storage_client import ConnectionConfig
 
@@ -66,6 +68,7 @@ RUN_SKILL = "transport_run_openmc"
 PLOT_SKILL = "transport_plot_geometry"
 RESULTS_SKILL = "transport_plot_results"
 BUILD_SKILL = "transport_build_model"
+VALIDATE_SKILL = "transport_validate_model"
 PLOT_TIMEOUT_S = 60.0
 PROGRESS_INTERVAL_S = 5.0
 QUEUE_POLL_S = 1.0
@@ -84,6 +87,47 @@ DENSITY_TOLERANCE = 0.01  # relative; spec vs model
 SPEC_CHECK = "material specification consistency"
 MAX_DOCUMENT_BYTES = 100_000
 STRUCTURED_SUFFIXES = {".json": "JSON", ".yaml": "YAML", ".yml": "YAML"}
+# A suggested fix for each failed check, by check name: shown to the user by
+# transport_validate_model and given to the LLM when a build repairs its script.
+FIX_HINTS = {
+    "script runs": "Fix the error the script raised, and end the script with "
+    "model.export_to_model_xml().",
+    "validation": "The checker stopped (see the detail): simplify the model, or try again.",
+    "nuclear data": "Use only nuclides and thermal scattering tables the library has (e.g. "
+    "add_element for natural elements), or drop the missing ones.",
+    "densities": "Give every material a density, e.g. set_density('g/cm3', value).",
+    "run settings": "Set particles and batches; for an eigenvalue run, inactive batches below "
+    "batches; for a fixed-source run, a source.",
+    "overlaps in plots": "Two cells claim the space shown in red: make their regions disjoint, "
+    "e.g. bound the outer cell by the inner cell's surface.",
+    "overlaps": "The listed cells overlap: make their regions disjoint.",
+    "lost particles": "Some space belongs to no cell: make the cells fill everything inside the "
+    "outer boundary, and put the boundary condition on the outermost surfaces.",
+    "short test run": "Read the error: common causes are a source outside the geometry or the "
+    "fissionable material, and missing settings.",
+    "geometry and test run": "Fix the nuclear data and densities first; the geometry is checked "
+    "after that.",
+    SPEC_CHECK: "Make the materials match the specification exactly: names, densities, elements "
+    "and thermal scattering tables, and no extra materials.",
+}
+
+
+def fix_hint(c: dict[str, Any]) -> str | None:
+    """The suggested fix for a failed check. A test run stopped by a geometry error
+    needs that error fixed, not its own."""
+    if c["name"] == "short test run" and str(c.get("detail", "")).startswith("Stopped by"):
+        return "Fix the geometry errors above first: the test run stops at the first one."
+    return FIX_HINTS.get(c["name"])
+
+
+def failure_lines(failed: list[dict[str, Any]]) -> str:
+    """The failed checks for an LLM repair prompt, one per line, with their fixes."""
+    return "\n".join(
+        f"- {c['name']}: {c['detail']}" + (f" (suggested fix: {fix_hint(c)})" if fix_hint(c) else "")
+        for c in failed
+    )
+
+
 # Report sections for assumed parameters, in order; anything else goes under "Other".
 CATEGORIES = ("geometry", "materials", "boundary", "source", "settings", "tallies")
 
@@ -313,6 +357,24 @@ def check(name: str, passed: bool, detail: str) -> dict[str, Any]:
     return {"name": name, "passed": bool(passed), "detail": detail}
 
 
+def no_validation() -> dict[str, Any]:
+    """A validation result with nothing found yet, in the shape runner.py returns."""
+    return {"checks": [], "materials": [], "settings": {}, "plots": [],
+            "tallies": [], "warnings": [], "openmc_version": ""}
+
+
+class _SpecDumper(yaml.SafeDumper):
+    """YAML for people: multi-line values (e.g. lattice maps) as literal blocks."""
+
+
+_SpecDumper.add_representer(str, lambda dumper, value: dumper.represent_scalar(
+    "tag:yaml.org,2002:str", value, style="|" if "\n" in value else None))
+
+
+def spec_yaml(spec: dict[str, Any]) -> str:
+    return yaml.dump(spec, Dumper=_SpecDumper, sort_keys=False, allow_unicode=True, width=100)
+
+
 def parse_json_object(text: str) -> Any:
     """The JSON object in an LLM reply, or None."""
     start, end = text.find("{"), text.rfind("}")
@@ -504,6 +566,73 @@ def _grouped(params: list[dict[str, Any]], with_reason: bool, reason: str = "Rea
     return lines
 
 
+def _settings_table(settings: dict[str, Any]) -> list[str]:
+    particles, batches = settings["particles"], settings.get("batches") or 0
+    eigenvalue = settings.get("run_mode") == "eigenvalue"
+    inactive = (settings.get("inactive") or 0) if eigenvalue else 0
+    rows = [("Run mode", settings.get("run_mode", "")), ("Particles per batch", f"{particles:,}"),
+            ("Batches", batches)]
+    if eigenvalue:
+        rows += [("Inactive batches", inactive), ("Active batches", batches - inactive)]
+    rows.append(("Active particle histories", f"{particles * (batches - inactive):,}"))
+    return _table(("Setting", "Value"), rows)
+
+
+def _tallies_table(tallies: list[dict[str, Any]]) -> list[str]:
+    return _table(("Tally", "Scores", "Filters"), [
+        (t["name"], ", ".join(t.get("scores") or []), "; ".join(t.get("filters") or []) or "none")
+        for t in tallies
+    ])
+
+
+def checks_section(checks: list[dict[str, Any]], with_spec: bool, with_fixes: bool = False) -> list[str]:
+    """The "Automated checks" section: one line per check, a suggested fix under each
+    failed one (with_fixes), and what the checks do and don't cover."""
+    lines = ["", "## Automated checks", ""]
+    for c in checks:
+        lines.append(f"- {'✓' if c['passed'] else '✗'} **{c['name']}**: {c['detail']}")
+        if with_fixes and not c["passed"] and fix_hint(c):
+            lines.append(f"  - Suggested fix: {fix_hint(c)}")
+    scope = ("They compare the materials with the specification, but not the geometry or tallies"
+             if with_spec else "No specification was given, so the model isn't compared with a design")
+    lines += ["", f"These checks confirm that the model is well formed and runs. {scope}, and they "
+              "do not validate physical accuracy."]
+    return lines
+
+
+def validation_report(validation: dict[str, Any], title: str, spec_given: bool) -> str:
+    """transport_validate_model's report: the model as the checker found it and every
+    check, with a suggested fix for each failure. Empty sections are left out."""
+    checks = validation.get("checks") or []
+    failed = [c for c in checks if not c["passed"]]
+    status = (f"All {len(checks)} automated checks passed" if not failed
+              else f"{len(failed)} of {len(checks)} automated checks failed: the model is NOT valid")
+    lines = [f"# Model check: {title}", "", f"**{status}.**"]
+    settings = validation.get("settings") or {}
+    if settings.get("particles"):
+        lines += ["", "## Run settings", ""] + _settings_table(settings)
+    materials = validation.get("materials") or []
+    if materials:
+        lines += ["", "## Materials", ""] + _table(("Material", "Density (g/cm3)", "Elements",
+                                                    "Thermal scattering"), [
+            (m.get("name") or f"material {m.get('id', '')}".strip(),
+             f"{m['density_g_cm3']:.6g}" if m.get("density_g_cm3") else "none",
+             ", ".join(m.get("elements") or []), ", ".join(m.get("s_alpha_beta") or []) or "none")
+            for m in materials
+        ])
+    tallies = validation.get("tallies") or []
+    if tallies:
+        lines += ["", "## Tallies", ""] + _tallies_table(tallies)
+    warnings_ = [w for w in validation.get("warnings") or [] if w]
+    if warnings_:
+        lines += ["", "## Warnings", ""] + [f"- {w}" for w in warnings_]
+    if checks:
+        lines += checks_section(checks, with_spec=spec_given, with_fixes=True)
+    if validation.get("openmc_version"):
+        lines += ["", f"<sub>OpenMC {validation['openmc_version']}.</sub>"]
+    return "\n".join(lines) + "\n"
+
+
 def model_report(
     spec: dict[str, Any],
     validation: dict[str, Any],
@@ -545,23 +674,11 @@ def model_report(
         if chosen:
             lines += _grouped(chosen, with_reason=True)
         if settings.get("particles"):
-            particles, batches = settings["particles"], settings.get("batches") or 0
-            eigenvalue = settings.get("run_mode") == "eigenvalue"
-            inactive = (settings.get("inactive") or 0) if eigenvalue else 0
-            rows = [("Run mode", settings.get("run_mode", "")), ("Particles per batch", f"{particles:,}"),
-                    ("Batches", batches)]
-            if eigenvalue:
-                rows += [("Inactive batches", inactive), ("Active batches", batches - inactive)]
-            rows.append(("Active particle histories", f"{particles * (batches - inactive):,}"))
-            lines += ["", "**Run settings**", ""] + _table(("Setting", "Value"), rows)
+            lines += ["", "**Run settings**", ""] + _settings_table(settings)
 
     tallies = validation.get("tallies") or []
     if tallies:
-        lines += ["", "## Tallies", ""]
-        lines += _table(("Tally", "Scores", "Filters"), [
-            (t["name"], ", ".join(t.get("scores") or []), "; ".join(t.get("filters") or []) or "none")
-            for t in tallies
-        ])
+        lines += ["", "## Tallies", ""] + _tallies_table(tallies)
 
     derived = [p for p in params if p.get("source") == "derived"]
     if derived:
@@ -576,11 +693,7 @@ def model_report(
         lines += ["", "## Warnings", ""] + [f"- {w}" for w in warnings_]
 
     if checks:
-        lines += ["", "## Automated checks", ""]
-        lines += [f"- {'✓' if c['passed'] else '✗'} **{c['name']}**: {c['detail']}" for c in checks]
-        lines += ["", "These checks confirm that the model is well formed and runs. They compare the "
-                  "materials with the specification, but not the geometry or tallies, and they do "
-                  "not validate physical accuracy."]
+        lines += checks_section(checks, with_spec=True)
 
     meta = [f"{attempts} attempt{'s' if attempts != 1 else ''}"]
     if usage.get("total_tokens"):
@@ -743,6 +856,8 @@ class PrometheusTransportAgent(PrometheusAgent):
             return await self._plot_results(params, context, event_queue)
         if skill == BUILD_SKILL:
             return await self._build(params, context, event_queue)
+        if skill == VALIDATE_SKILL:
+            return await self._validate(params, context, event_queue)
         if skill != RUN_SKILL:
             return {"status": "error", "error": f"Unknown skill: {skill}"}
 
@@ -791,6 +906,28 @@ class PrometheusTransportAgent(PrometheusAgent):
             await self.declare_long_running(context, event_queue, message=message)
 
         return go_background
+
+    async def _hand_off(
+        self,
+        work: Awaitable[dict[str, Any]],
+        go_background: Callable[[str], Awaitable[None]],
+        message: str,
+    ) -> dict[str, Any]:
+        """Await work (a build or a check), handing it to the background with message
+        if it holds the chat longer than background_after_s()."""
+        task = asyncio.ensure_future(work)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=background_after_s())
+            if not done:
+                await go_background(message)
+            return await task
+        except RunRefused as exc:
+            return {"status": "error", "error": str(exc), "retryable": True}
+        except asyncio.CancelledError:
+            task.cancel()
+            with suppress(asyncio.CancelledError, RunRefused):
+                await task
+            raise
 
     async def _script_from(
         self, params: dict[str, Any], context: RequestContext
@@ -1106,29 +1243,16 @@ class PrometheusTransportAgent(PrometheusAgent):
                 return {"status": "error", "error": problem}
 
         go_background = self._backgrounder(context, event_queue)
-        task = asyncio.create_task(
-            self._build_model(intent.strip(), fixed, context, event_queue, go_background, document)
+        return await self._hand_off(
+            self._build_model(intent.strip(), fixed, context, event_queue, go_background, document),
+            go_background, "Building and checking the model; the result will follow.",
         )
-        try:
-            done, _ = await asyncio.wait({task}, timeout=background_after_s())
-            if not done:
-                await go_background("Building and checking the model; the result will follow.")
-            return await task
-        except RunRefused as exc:
-            return {"status": "error", "error": str(exc), "retryable": True}
-        except asyncio.CancelledError:
-            task.cancel()
-            with suppress(asyncio.CancelledError, RunRefused):
-                await task
-            raise
 
     async def _design_document(
         self, params: dict[str, Any], context: RequestContext
     ) -> tuple[tuple[str, dict[str, Any] | str] | None, str | None]:
         """(file name, content) of the attached design document, or an error. JSON and
         YAML become structured parameters; Markdown or other text is passed as text."""
-        import yaml
-
         try:
             path = await self.get_artifact_file_path(
                 str(params["document_artifact_id"]), context=context, artifacts=params.get("artifacts")
@@ -1243,8 +1367,8 @@ class PrometheusTransportAgent(PrometheusAgent):
         request = f"Specification:\n```json\n{json.dumps(spec, indent=2)}\n```"
         if previous:
             request += (
-                f"\n\nPrevious script:\n```python\n{previous}```\n\nIt failed these checks:\n- "
-                + "\n- ".join(f"{c['name']}: {c['detail']}" for c in failed)
+                f"\n\nPrevious script:\n```python\n{previous}```\n\nIt failed these checks:\n"
+                + failure_lines(failed)
             )
         messages = [{"role": "system", "content": system}, {"role": "user", "content": request}]
         text, used = await self._ask_llm(context, messages, SCRIPT_FLAVOR)
@@ -1252,17 +1376,17 @@ class PrometheusTransportAgent(PrometheusAgent):
         return extract_python(text)
 
     async def _validate_script(
-        self, script: str, context: RequestContext, event_queue: EventQueue
+        self, script: str, context: RequestContext, event_queue: EventQueue, review_plots: bool = False
     ) -> tuple[dict[str, Any], Path, Path]:
-        """Run runner.py --validate on the script. Returns (validation, root, workdir);
-        the caller deletes root."""
+        """Run runner.py --validate on the script (with --plots, it always draws the x-y
+        and x-z slices). Returns (validation, root, workdir); the caller deletes root."""
         root, workdir = make_workdir({"model.py": script})
-        worker = OpenMCRunWorker(workdir, root, VALIDATE_TIMEOUT_S, args=("--validate",))
+        args = ("--validate", "--plots") if review_plots else ("--validate",)
+        worker = OpenMCRunWorker(workdir, root, VALIDATE_TIMEOUT_S, args=args)
         run = await self.run_worker(worker, context, event_queue)
         result = run["result"] or {}
         output = (run["stderr_tail"] or run["stdout_tail"])[-1500:]
-        validation: dict[str, Any] = {"checks": [], "materials": [], "settings": {}, "plots": [],
-                                      "tallies": [], "warnings": [], "openmc_version": ""}
+        validation = no_validation()
         if run["outcome"] != "finished":
             what = run["outcome"].replace("_", " ")
             validation["checks"] = [check("validation", False, f"Validation {what} after {run['elapsed_s']} s.")]
@@ -1275,6 +1399,33 @@ class PrometheusTransportAgent(PrometheusAgent):
         else:
             error = result.get("error") or f"The validator exited with status {run['returncode']}: {output}"
             validation["checks"] = [check("validation", False, str(error))]
+        return validation, root, workdir
+
+    async def _check_model(
+        self,
+        script: str,
+        spec: dict[str, Any] | None,
+        context: RequestContext,
+        event_queue: EventQueue,
+        on_wait: Callable[[int], Awaitable[None]],
+        review_plots: bool = False,
+    ) -> tuple[dict[str, Any], Path | None, Path | None]:
+        """Every automated check on a script: the sandboxed validator in a run slot,
+        then the materials against the spec, if one is given. Shared by
+        transport_build_model (each attempt) and transport_validate_model. Returns
+        (validation, root, workdir); the caller deletes root."""
+        root = workdir = None
+        problem = script_problem(script)
+        if problem:
+            validation = no_validation()
+            validation["checks"] = [check("script runs", False, problem)]
+        else:
+            async with self.run_queue.slot(self._user(), on_wait):
+                validation, root, workdir = await self._validate_script(
+                    script, context, event_queue, review_plots
+                )
+        if spec and validation["materials"]:
+            validation["checks"].append(compare_with_spec(spec, validation["materials"]))
         return validation, root, workdir
 
     async def _build_model(
@@ -1311,17 +1462,10 @@ class PrometheusTransportAgent(PrometheusAgent):
                 if root:
                     shutil.rmtree(root, ignore_errors=True)
                     root = workdir = None
-                problem = script_problem(script)
-                if problem:
-                    validation = {"checks": [check("script runs", False, problem)],
-                                  "materials": [], "settings": {}, "plots": [],
-                                  "tallies": [], "warnings": [], "openmc_version": ""}
-                else:
-                    await status("Checking the model: nuclear data, overlaps, lost particles…")
-                    async with self.run_queue.slot(self._user(), on_wait):
-                        validation, root, workdir = await self._validate_script(script, context, event_queue)
-                if validation["materials"]:
-                    validation["checks"].append(compare_with_spec(spec, validation["materials"]))
+                await status("Checking the model: nuclear data, overlaps, lost particles…")
+                validation, root, workdir = await self._check_model(
+                    script, spec, context, event_queue, on_wait
+                )
                 failed = [c for c in validation["checks"] if not c["passed"]]
                 attempts.append({"attempt": attempt, "failed": [c["name"] for c in failed]})
                 if not failed:
@@ -1369,20 +1513,17 @@ class PrometheusTransportAgent(PrometheusAgent):
                 # The structured spec: every requirement and its provenance, for tools.
                 metadata={"openmc_spec": json.dumps(spec)},
             )
-            plot_ids = []
-            for name in validation.get("plots") or []:
-                path = workdir / name if workdir else None
-                if path and path.is_file():
-                    basis = name.removeprefix("geometry_").removesuffix(".png")
-                    ref = await self._upload(
-                        context, event_queue, path=path, mime_type="image/png",
-                        description=f"Geometry of {spec['title']}: {basis[0]}-{basis[1]} slice, "
-                        "coloured by material, overlaps in red",
-                    )
-                    plot_ids.append(ref.artifact_id)
+            # The same spec as a file (YAML: the chat shows it like the script), so
+            # transport_validate_model can check the model against it later.
+            spec_path = out / "model_spec.yaml"
+            spec_path.write_text(spec_yaml(spec))
+            spec_ref = await self._upload(
+                context, event_queue, path=spec_path, mime_type="application/yaml",
+                description=f"Model specification: {spec['title']}: every parameter with its source",
+            )
         finally:
             shutil.rmtree(out, ignore_errors=True)
-
+        plot_ids = await self._upload_plots(validation, workdir, spec["title"], context, event_queue)
 
         assumptions = assumption_lines(spec)
         limitations = [c for c in (spec.get("limitations") or spec.get("concerns") or []) if c]
@@ -1390,6 +1531,7 @@ class PrometheusTransportAgent(PrometheusAgent):
         ids = {
             "script_artifact_id": script_ref.artifact_id,
             "report_artifact_id": report_ref.artifact_id,
+            "spec_artifact_id": spec_ref.artifact_id,
         }
         if plot_ids:  # only for a model with overlaps: the evidence, overlaps in red
             ids["geometry_plot_artifact_ids"] = plot_ids
@@ -1438,11 +1580,150 @@ class PrometheusTransportAgent(PrometheusAgent):
             " To show the model, call transport_plot_geometry with script_artifact_id."
             " Run it only when the user asks: then call transport_run_openmc with"
             " script_artifact_id (and particles/batches if the user gave them)."
+            " If the user asks to check the model again, or has changed its script, call"
+            " transport_validate_model with script_artifact_id and spec_artifact_id."
             " The build is complete: report it to the user. Do not run or plot it until"
             " the user asks."
         )
         message = " ".join(parts)
         return {"status": "success", "message": message, **details}
+
+    # --- transport_validate_model ---------------------------------------------------
+
+    async def _validate(
+        self, params: dict[str, Any], context: RequestContext, event_queue: EventQueue
+    ) -> dict[str, Any]:
+        """transport_validate_model: every automated check on a script, a report with a
+        suggested fix for each failure, and x-y and x-z slices for review. No LLM."""
+        script, problem = await self._script_from(params, context)
+        if problem:
+            return {"status": "error", "error": problem}
+        spec = None
+        if params.get("spec_artifact_id"):
+            spec, problem = await self._spec_from(params, context)
+            if problem:
+                return {"status": "error", "error": problem}
+        go_background = self._backgrounder(context, event_queue)
+
+        async def on_wait(ahead: int) -> None:
+            await go_background(f"Waiting for a free OpenMC slot to check the model: {ahead} run(s) ahead.")
+
+        async def validate() -> dict[str, Any]:
+            await self.send_status_update(
+                context=context, event_queue=event_queue,
+                message="Checking the model: nuclear data, overlaps, lost particles…",
+            )
+            validation, root, workdir = await self._check_model(
+                script, spec, context, event_queue, on_wait, review_plots=True
+            )
+            try:
+                return await self._report_validation(validation, spec, workdir, context, event_queue)
+            finally:
+                if root:
+                    shutil.rmtree(root, ignore_errors=True)
+
+        return await self._hand_off(validate(), go_background, "Checking the model; the result will follow.")
+
+    async def _spec_from(
+        self, params: dict[str, Any], context: RequestContext
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """The model specification (YAML or JSON) from spec_artifact_id, or an error."""
+        try:
+            path = await self.get_artifact_file_path(
+                str(params["spec_artifact_id"]), context=context, artifacts=params.get("artifacts")
+            )
+            if path.stat().st_size > MAX_DOCUMENT_BYTES:
+                return None, f"The specification is larger than {MAX_DOCUMENT_BYTES // 1000} kB."
+            spec = yaml.safe_load(path.read_text())
+        except (UnicodeDecodeError, yaml.YAMLError) as exc:
+            return None, f"The specification is not valid YAML or JSON: {exc}"
+        except (FileNotFoundError, ValueError) as exc:
+            return None, f"Could not get the specification: {exc}"
+        problems = spec_problems(spec)
+        if problems:
+            return None, ("spec_artifact_id is not a model specification from transport_build_model "
+                          "(its model_spec.yaml): " + "; ".join(problems[:5]))
+        return spec, None
+
+    async def _report_validation(
+        self,
+        validation: dict[str, Any],
+        spec: dict[str, Any] | None,
+        workdir: Path | None,
+        context: RequestContext,
+        event_queue: EventQueue,
+    ) -> dict[str, Any]:
+        """Upload the validation report and the slices; write the reply. A model with a
+        failed check is never called valid."""
+        title = spec["title"] if spec else "OpenMC model"
+        checks = validation.get("checks") or []
+        failed = [c for c in checks if not c["passed"]]
+        out = Path(tempfile.mkdtemp(prefix="openmc-check-"))
+        try:
+            report_path = out / "validation_report.md"
+            report_path.write_text(validation_report(validation, title, spec is not None))
+            report_ref = await self._upload(
+                context, event_queue, path=report_path, mime_type="text/markdown",
+                description=f"Validation report: {title}: "
+                + (f"{len(failed)} failed check(s), NOT valid" if failed else "all checks passed"),
+            )
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+        plot_ids = await self._upload_plots(validation, workdir, title, context, event_queue)
+
+        if failed:
+            reasons = " ".join(
+                f"{c['name']}: {str(c['detail'])[:400]} Suggested fix: "
+                f"{fix_hint(c) or 'see the validation report.'}"
+                for c in failed
+            )
+            message = (
+                f"{len(failed)} of {len(checks)} automated checks failed, so the model is NOT "
+                f"valid. {reasons} Tell the user which checks failed and the suggested fixes. "
+                "Don't run the model unless the user decides to."
+            )
+        else:
+            message = (
+                f"All {len(checks)} automated checks passed: the model is well formed and runs"
+                + (", and its materials match the specification." if spec else
+                   ". No specification was given, so it wasn't compared with a design.")
+                + " The checks don't validate physical accuracy."
+            )
+        message += " The report and any geometry slices are shown in the chat; don't list them."
+        result = {
+            "status": "success",
+            "message": message,
+            "valid": not failed,
+            "checks": [{"name": c["name"], "passed": c["passed"], "detail": c["detail"]} for c in checks],
+            "report_artifact_id": report_ref.artifact_id,
+        }
+        if plot_ids:
+            result["geometry_plot_artifact_ids"] = plot_ids
+        return result
+
+    async def _upload_plots(
+        self,
+        validation: dict[str, Any],
+        workdir: Path | None,
+        title: str,
+        context: RequestContext,
+        event_queue: EventQueue,
+    ) -> list[str]:
+        """Upload the validator's geometry slices; returns their artifact ids."""
+        overlaps = any(c["name"] == "overlaps in plots" and not c["passed"]
+                       for c in validation.get("checks") or [])
+        ids = []
+        for name in validation.get("plots") or []:
+            path = workdir / name if workdir else None
+            if path and path.is_file():
+                basis = name.removeprefix("geometry_").removesuffix(".png")
+                ref = await self._upload(
+                    context, event_queue, path=path, mime_type="image/png",
+                    description=f"Geometry of {title}: {basis[0]}-{basis[1]} slice, coloured by material"
+                    + (", overlaps in red" if overlaps else ""),
+                )
+                ids.append(ref.artifact_id)
+        return ids
 
     async def _upload(
         self,

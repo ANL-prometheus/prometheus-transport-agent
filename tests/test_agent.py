@@ -532,11 +532,12 @@ SPEC = {
 # Reports the checks and materials a real validation would, steered by markers in
 # the script: OVERLAP fails the overlap check, LOW_DENSITY changes the fuel density.
 VALIDATE = """
-assert sys.argv[2:] == ["--validate"]
+assert sys.argv[2:] in (["--validate"], ["--validate", "--plots"])
 script = (work / "model.py").read_text()
 overlap = "OVERLAP" in script
-plots = [f"geometry_{basis}.png" for basis in ("xy", "xz")] if overlap else []
-for name in plots:  # only a model with overlaps gets plots, as evidence
+review = "--plots" in sys.argv
+plots = [f"geometry_{basis}.png" for basis in ("xy", "xz")] if overlap or review else []
+for name in plots:  # a build gets plots only for overlaps, as evidence; a validation always
     (work / name).write_bytes(b"PNG")
 (work / "result.json").write_text(json.dumps({
     "status": "success",
@@ -595,7 +596,7 @@ async def test_build_returns_a_checked_model_with_its_assumptions(
     assert "script_artifact_id" in result["message"]
     assert [r["flavor"] for r in llm.requests] == ["medium", "large"]
     assert '"enrichment": "3 wt%"' in llm.requests[0]["messages"][1]["content"]
-    script, report = agent.uploads  # no geometry plots for a good model, no JSON dumps
+    script, report, spec = agent.uploads  # no geometry plots for a good model, no JSON dumps
     assert script["mime_type"] == "text/x-python"
     assert script["data"].decode() == "# GOOD\nmodel.export_to_model_xml()\n"
     assert "geometry_plot_artifact_ids" not in result
@@ -869,5 +870,84 @@ async def test_a_refused_metadata_upload_still_delivers_the_build(
     result = await build(agent, context, event_queue)
 
     assert result["status"] == "success", result
-    script, report = agent.uploads
+    script, report, spec = agent.uploads
     assert report["file_path"].name == "model_report.md" and report["metadata"] is None
+
+
+# --- transport_validate_model: the same fake validator, no LLM -------------------------
+
+
+async def validate(agent, context, event_queue, **params):
+    return await agent._execute({"skill_id": "transport_validate_model", **params}, context, event_queue)
+
+
+async def test_build_hands_over_its_spec_for_later_checks(
+    agent, llm, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    llm.replies = [json.dumps(SPEC), script_reply("GOOD")]
+
+    result = await build(agent, context, event_queue)
+
+    spec = agent.uploads[2]
+    assert spec["file_path"].name == "model_spec.yaml" and spec["mime_type"] == "application/yaml"
+    assert result["spec_artifact_id"] == "art-3" and "transport_validate_model" in result["message"]
+    assert agent_module.yaml.safe_load(spec["data"]) == SPEC
+
+
+async def test_validate_reports_a_good_model_with_slices_for_review(
+    agent, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+
+    result = await validate(agent, context, event_queue, script="# GOOD\nmodel.export_to_model_xml()\n")
+
+    assert result["status"] == "success" and result["valid"] is True, result
+    assert len(result["geometry_plot_artifact_ids"]) == 2  # always drawn for review
+    report = agent.uploads[0]
+    assert report["file_path"].name == "validation_report.md"
+    text = report["data"].decode()
+    assert "**All 3 automated checks passed.**" in text and "| UO2 fuel | 10.4 | O, U | none |" in text
+    assert "No specification was given" in text and "Suggested fix" not in text
+
+
+async def test_validate_never_calls_a_failing_model_valid_and_suggests_fixes(
+    agent, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+
+    result = await validate(agent, context, event_queue, script="# OVERLAP\nmodel.export_to_model_xml()\n")
+
+    assert result["status"] == "success" and result["valid"] is False
+    fix = agent_module.FIX_HINTS["overlaps"]
+    assert "NOT valid" in result["message"] and f"Suggested fix: {fix}" in result["message"]
+    text = agent.uploads[0]["data"].decode()
+    assert "1 of 3 automated checks failed: the model is NOT valid" in text
+    assert f"  - Suggested fix: {fix}" in text
+
+
+async def test_validate_compares_the_materials_with_a_spec_artifact(
+    agent, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, VALIDATE))
+    spec_file = tmp_path / "model_spec.yaml"
+    spec_file.write_text(agent_module.spec_yaml(SPEC))
+    await attach(agent, monkeypatch, spec_file)
+
+    result = await validate(agent, context, event_queue, spec_artifact_id="art-9",
+                            script="# LOW_DENSITY\nmodel.export_to_model_xml()\n")
+
+    assert result["valid"] is False
+    (spec_check,) = [c for c in result["checks"] if c["name"] == agent_module.SPEC_CHECK]
+    assert 'density 5 g/cm3 in the model, 10.4 in the spec' in spec_check["detail"]
+    assert "# Model check: PWR pin cell" in agent.uploads[0]["data"].decode()
+
+
+async def test_validate_refuses_a_file_that_is_not_a_spec(agent, monkeypatch, tmp_path, context, event_queue):
+    not_spec = tmp_path / "notes.yaml"
+    not_spec.write_text("pitch: 1.26\n")
+    await attach(agent, monkeypatch, not_spec)
+
+    result = await validate(agent, context, event_queue, spec_artifact_id="art-9", script=PINCELL)
+
+    assert result["status"] == "error" and "not a model specification" in result["error"]
