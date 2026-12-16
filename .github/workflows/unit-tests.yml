@@ -1,0 +1,26 @@
+# Unit tests and lint. No OpenMC needed: the integration tests (marked
+# "integration") run only inside the agent image, so they are skipped here.
+# prometheus_api comes from prometheus_core at PROMETHEUS_CORE_REF; keep that in
+# step with the platform version the team runs.
+name: unit-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    env:
+      PROMETHEUS_CORE_REF: devel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6  # Python 3.12 from .python-version
+      - run: uv sync --locked
+      - run: uv pip install "prometheus_api @ git+https://github.com/idaholab/prometheus_core.git@${PROMETHEUS_CORE_REF}#subdirectory=sdk"
+      - run: uv run ruff check .
+      - run: uv run pytest -m "not integration"

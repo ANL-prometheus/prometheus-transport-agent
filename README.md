@@ -210,9 +210,9 @@ docker run --rm -v "$PWD":/src -w /src \
      /opt/openmc/bin/python -m pytest -p no:cacheprovider --noconftest tests/test_runner.py'
 ```
 
-GitLab CI runs the unit tests and lint on every push (`unit-tests` in
-`.gitlab-ci.yml`), installing `prometheus_api` from `prometheus_core` at
-`PROMETHEUS_CORE_REF` (`devel`).
+GitHub Actions runs the unit tests and lint on every push to `main` and every pull
+request (`.github/workflows/unit-tests.yml`), installing `prometheus_api` from
+`prometheus_core` at `PROMETHEUS_CORE_REF` (`devel`).
 
 ## How OpenMC and the nuclear data get into the container
 
