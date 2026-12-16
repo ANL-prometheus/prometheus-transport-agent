@@ -412,6 +412,29 @@ def test_a_run_continues_until_its_k_eff_target_is_met(tmp_path):
     assert target["met"] and target["reached"] <= 300
     assert 10 < result["batches"] == result["targets"]["batches_run"] < 1000  # past the script's 10
     assert result["seed"] == 3 and result["run_inputs"] == ["model.xml"]
+    assert result["cost"]["threads"] >= 1 and result["cost"]["active_rate"] > 0
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_an_estimate_measures_a_short_pilot_of_the_run_asked_for(tmp_path):
+    (tmp_path / "run_options.json").write_text(json.dumps({"particles": 20000, "batches": 200}))
+    script = "import openmc.examples\nopenmc.examples.pwr_pin_cell().export_to_model_xml()\n"
+    (tmp_path / "model.py").write_text(script)
+    cwd = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        runner.main(tmp_path, estimate_only=True)
+    finally:
+        os.chdir(cwd)
+    result = json.loads((tmp_path / "result.json").read_text())
+
+    assert result["status"] == "success", result
+    assert result["requested"] == {"run_mode": "eigenvalue", "particles": 20000, "batches": 200, "inactive": 5}
+    pilot = result["pilot"]
+    assert (pilot["particles"], pilot["inactive"], pilot["active"]) == (1000, 2, 40)
+    assert pilot["inactive_rate"] > 0 and pilot["active_rate"] > 0 and pilot["keff_std"] > 0
+    assert not list(tmp_path.glob("statepoint.*.h5"))  # nothing ran at full size
 
 
 # --- --validate --------------------------------------------------------------------

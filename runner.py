@@ -6,6 +6,7 @@ Usage (inside the container, from the OpenMC conda env, never prometheus_api's):
     /opt/openmc/bin/python /app/runner.py <workdir> --plot   # plot only, no transport
     /opt/openmc/bin/python /app/runner.py <workdir> --plot-results   # plot a tally
     /opt/openmc/bin/python /app/runner.py <workdir> --validate   # check a built model
+    /opt/openmc/bin/python /app/runner.py <workdir> --estimate   # a pilot, to estimate a run
 
 The working directory holds ``model.py``, the user's (or orchestrator's) script.
 The script builds the model and exports the XML inputs. A call to
@@ -32,6 +33,7 @@ import math
 import os
 import re
 import runpy
+import statistics
 import sys
 import time
 import traceback
@@ -341,6 +343,28 @@ def _global_estimators(sp) -> dict:
     return estimators
 
 
+def threads() -> int:
+    """OpenMC's threads: OMP_NUM_THREADS (the agent sets it), else every CPU."""
+    return int(os.getenv("OMP_NUM_THREADS") or os.cpu_count() or 1)
+
+
+def measured_rates(sp) -> dict:
+    """Initialization time and particles per second in inactive and active
+    batches, from the statepoint's runtime breakdown."""
+    runtime = sp.runtime
+    inactive = int(sp.n_inactive or 0)  # None for fixed source
+    active = int(sp.current_batch) - inactive
+
+    def rate(batches: int, seconds) -> float | None:
+        return round(sp.n_particles * batches / seconds) if batches > 0 and seconds else None
+
+    return {
+        "initialization_s": round(float(runtime.get("total initialization", 0)), 2),
+        "inactive_rate": rate(inactive, runtime.get("inactive batches")),
+        "active_rate": rate(active, runtime.get("active batches")),
+    }
+
+
 def summarize(statepoint: Path, workdir: Path, runtime_s: float) -> dict:
     """The numbers the agent returns, read from one statepoint file."""
     import openmc
@@ -360,6 +384,9 @@ def summarize(statepoint: Path, workdir: Path, runtime_s: float) -> dict:
             "statepoint": str(statepoint.relative_to(workdir)),
             "runtime_s": round(runtime_s, 2),
         }
+        # What the run cost: the wall time (script and OpenMC) on this many threads.
+        result["cost"] = {"wall_time_s": round(runtime_s, 1), "threads": threads(),
+                          "core_hours": round(runtime_s * threads() / 3600, 4), **measured_rates(sp)}
         if sp.run_mode == "eigenvalue" and sp.keff is not None:
             result["keff"] = _finite(sp.keff.n)
             result["keff_std"] = _finite(sp.keff.s)
@@ -989,6 +1016,71 @@ def validate(workdir: Path, real_run, review_plots: bool = False) -> dict:
     return result
 
 
+# The estimate's pilot: a few batches with the model's tallies, at most this many
+# particles per batch. Rates and the fall of the uncertainties are measured on it.
+PILOT_PARTICLES = 1000
+PILOT_INACTIVE = 2
+PILOT_ACTIVE = 40
+PILOT_DIR = "pilot"
+COMBINED_TO_MEDIAN = 0.8  # see pilot_run
+
+
+def pilot_run(workdir: Path, real_run, script_s: float) -> dict:
+    """Run the exported model briefly, as it is but at the pilot's size and without
+    triggers, and measure: initialization time, particles per second in inactive
+    and active batches, and k-eff's and the tallies' uncertainties after the
+    pilot's active batches. transport_estimate_run scales these to the run asked for."""
+    import openmc
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = _load_model(workdir)
+    s = model.settings
+    eigenvalue = s.run_mode == "eigenvalue"
+    if not s.particles or not s.batches:
+        return {"status": "error", "stage": "settings",
+                "error": "The run settings need particles and batches; set them in the script or the request."}
+    requested = {"run_mode": s.run_mode, "particles": int(s.particles), "batches": int(s.batches),
+                 "inactive": int(s.inactive or 0) if eigenvalue else 0}
+    if real_run is None:
+        return {"status": "error", "stage": "openmc", "error": "OpenMC is not installed in this Python environment."}
+    particles = min(requested["particles"], PILOT_PARTICLES)
+    s.particles = particles
+    if eigenvalue:
+        s.inactive = PILOT_INACTIVE
+    s.batches = (PILOT_INACTIVE if eigenvalue else 0) + PILOT_ACTIVE
+    s.trigger_active = False  # the pilot's size is fixed
+    pilot = workdir / PILOT_DIR
+    pilot.mkdir(exist_ok=True)
+    model.export_to_model_xml(pilot / "model.xml")
+    try:
+        real_run(output=False, cwd=str(pilot))
+    except Exception as exc:
+        message = " ".join(str(exc).split()).split(" ERROR: ")[0]  # OpenMC repeats it
+        return {"status": "error", "stage": "openmc", "error": f"The pilot run failed: {message[-1500:]}"}
+    statepoint = _newest_statepoint(pilot)
+    if statepoint is None:
+        return {"status": "error", "stage": "openmc", "error": "The pilot run wrote no statepoint file."}
+    with openmc.StatePoint(statepoint) as sp:
+        measured = {"particles": particles, "inactive": PILOT_INACTIVE if eigenvalue else 0,
+                    "active": PILOT_ACTIVE, **measured_rates(sp)}
+        if eigenvalue:
+            # OpenMC's combined k-eff uncertainty is unreliable from a few batches (one
+            # assembly pilot gave a third of the true value). The median of the three
+            # estimators' is robust, and in full runs the combined one (which OpenMC's
+            # trigger uses) came out at 0.7-0.9 times it (a pin cell, an assembly).
+            stds = [e["std_dev"] for name, e in _global_estimators(sp).items()
+                    if name.startswith("k-") and e["std_dev"] is not None]
+            measured["keff_std"] = (_finite(COMBINED_TO_MEDIAN * statistics.median(stds))
+                                    if stds else None)
+        scored = [(error, t.name or f"tally {t.id}") for t in sp.tallies.values()
+                  if (error := max_relative_error(t)) is not None]
+        measured["max_relative_error"], measured["tally"] = max(scored, default=(None, None))
+        measured["n_tallies"] = len(sp.tallies)
+    return {"status": "success", "requested": requested, "pilot": measured,
+            "script_s": round(script_s, 2), "threads": threads(), "history_limit": _history_limit()}
+
+
 class PlotError(Exception):
     """A tally that can't be plotted; the message says why (no traceback needed)."""
 
@@ -1315,6 +1407,7 @@ def main(
     plot_results: bool = False,
     validate_only: bool = False,
     review_plots: bool = False,
+    estimate_only: bool = False,
 ) -> int:
     """Run the script and OpenMC. With plot_only, build the model and plot its
     geometry instead; with plot_results, plot a tally from statepoint.h5
@@ -1360,6 +1453,15 @@ def main(
             "The script produced no OpenMC XML inputs. "
             "End it with model.export_to_model_xml().",
         )
+    script_s = time.monotonic() - start
+    if estimate_only:  # a short pilot of the run asked for: run_options.json sets its size
+        problem, _ = apply_run_options(workdir)
+        if problem:
+            return _error(workdir, "settings", problem)
+        try:
+            return _write(workdir, pilot_run(workdir, real_run, script_s))
+        except Exception:
+            return _error(workdir, "estimate", traceback.format_exc(limit=4))
     if validate_only:
         try:
             return _write(workdir, validate(workdir, real_run, review_plots))
@@ -1420,4 +1522,5 @@ if __name__ == "__main__":
     os.chdir(workdir)
     flags = sys.argv[2:]
     sys.exit(main(workdir, plot_only="--plot" in flags, plot_results="--plot-results" in flags,
-                  validate_only="--validate" in flags, review_plots="--plots" in flags))
+                  validate_only="--validate" in flags, review_plots="--plots" in flags,
+                  estimate_only="--estimate" in flags))

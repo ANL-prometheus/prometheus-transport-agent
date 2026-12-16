@@ -48,6 +48,13 @@ the statepoint (download), the script that ran, and a run report (Markdown)
   settings and tallies must stay as they were unless a failed check was about them.
   It returns a new script (the original is untouched) and `repair_report.md` with the
   diff.
+- **`transport_estimate_run`** estimates a run before it starts, without an LLM: a
+  pilot of 42 batches of up to 1,000 particles (`runner.py --estimate`) measures the
+  model's speed and how fast k-eff's and the tallies' uncertainties fall. The agent
+  scales these to the run asked for: wall time, CPU core-hours, the batches a
+  `keff_uncertainty_pcm` or `tally_relative_error` target needs, and whether that fits
+  the run limits (if not, the best uncertainty within them). On a pin cell and an
+  assembly, times came within 10% and a target's batches within 0.8–1.5×.
 - **A second skill, `transport_plot_geometry`**, plots an x-y, x-z or y-z slice of a
   model (optionally zoomed or moved) from a script or a previous run's script
   artifact. It builds the model without running transport.
@@ -62,7 +69,8 @@ the statepoint (download), the script that ran, and a run report (Markdown)
   absorption, track-length), the leakage fraction, and every tally in the model.
   Tallies of up to 50 rows include their values; larger ones (e.g. mesh tallies)
   are listed by size and stay in the statepoint. Geometry plots are drawn only
-  when asked for (`transport_plot_geometry`).
+  when asked for (`transport_plot_geometry`). The cost too: wall time, threads,
+  CPU core-hours, and particles per second (`run_report.md`'s Compute table).
 - **Fixed-source runs** (neutron or photon) work the same way; their results are
   the tallies and the leakage fraction, with no k-eff.
 - **Errors go back to the orchestrator** with the traceback and the end of OpenMC's
@@ -235,7 +243,7 @@ DAGMC, MPI), a shared prebuilt image, and how a shared deployment provides the d
 | File | Purpose |
 |---|---|
 | `agent.py` | The agent: validation, the run queue, running `runner.py`, uploading artifacts, the reply. |
-| `runner.py` | Runs inside OpenMC's Python: runs the script, checks the run's size, runs OpenMC, summarizes the statepoint and tallies, plots the geometry, validates built models, writes `result.json`. Never imports `prometheus_api`. |
+| `runner.py` | Runs inside OpenMC's Python: runs the script, checks the run's size, runs OpenMC, summarizes the statepoint and tallies, plots the geometry, validates built models, runs the estimate's pilot, writes `result.json`. Never imports `prometheus_api`. |
 | `agent_card.json` | The skills and their instructions for the orchestrator. |
 | `prompts/` | The model-building prompts and the OpenMC conventions guide. |
 | `examples/` | Reviewed example models the build step follows; the tests validate them. |

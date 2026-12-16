@@ -786,6 +786,8 @@ def test_run_report_notes_overrides_and_shows_leakage_in_percent():
         "keff": 0.86341, "keff_std": 0.00049, "particles": 50000, "batches": 100, "inactive": 20,
         "leakage_fraction": {"mean": 0.02352, "std_dev": 0.00007},
         "script_settings": {"particles": 10000, "batches": 100},
+        "cost": {"wall_time_s": 82.0, "threads": 4, "core_hours": 0.0911, "initialization_s": 2.6,
+                 "inactive_rate": 140000, "active_rate": 121000},
     })
 
     # Rerunning model.py alone would not reproduce this run: the report says so.
@@ -793,6 +795,51 @@ def test_run_report_notes_overrides_and_shows_leakage_in_percent():
     assert "batches (the script sets" not in report  # unchanged settings aren't listed
     assert "| Leakage | 2.352 % ± 0.007 |" in report
     assert "| Particle histories | 5,000,000 (4,000,000 active) |" in report
+    assert "| CPU core-hours | 0.091 |" in report and "| Rate, active batches | 121,000 particles/s |" in report
+
+
+# What runner.py --estimate measures: a pilot of 2 + 10 batches of 1,000 particles.
+MEASURED = {
+    "status": "success", "script_s": 1.0, "threads": 4, "history_limit": 10_000_000,
+    "requested": {"run_mode": "eigenvalue", "particles": 10000, "batches": 100, "inactive": 20},
+    "pilot": {"particles": 1000, "inactive": 2, "active": 10, "initialization_s": 2.0,
+              "inactive_rate": 50000, "active_rate": 40000, "keff_std": 0.008,
+              "max_relative_error": None, "tally": None, "n_tallies": 0},
+}
+
+
+def test_an_estimate_scales_the_pilot_to_the_run_and_its_target():
+    estimate = agent_module.run_estimate(MEASURED, {"keff_uncertainty_pcm": 20}, timeout_s=600)
+
+    # 1 s script + 2 s initialization + 200,000 histories at 50,000/s + 800,000 at 40,000/s.
+    assert estimate["run"]["wall_time_s"] == 27.0 and estimate["run"]["over_limits"] == []
+    # ±800 pcm after 10,000 active histories: ±20 pcm needs 16,000,000, i.e. 1,600 active batches.
+    target = estimate["targets"]["keff_uncertainty_pcm"]
+    assert target["batches"] == 1620
+    assert target["over_limits"] == ["the limit of 10,000,000 particle histories"]
+    # The history limit leaves 9,800,000 active histories: 80,000 / sqrt(9,800,000) pcm.
+    assert round(target["best_within_limits"], 1) == 25.6
+
+    fixed_source = {**MEASURED, "requested": {**MEASURED["requested"], "run_mode": "fixed source"}}
+    with pytest.raises(ValueError, match="eigenvalue runs only"):
+        agent_module.run_estimate(fixed_source, {"keff_uncertainty_pcm": 20}, timeout_s=600)
+
+
+async def test_estimate_skill_replies_with_the_estimate_and_uploads_nothing(
+    agent, monkeypatch, tmp_path, context, event_queue
+):
+    body = f"(work / 'result.json').write_text(json.dumps({MEASURED!r}))\n"
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, body))
+
+    result = await agent._execute(
+        {"skill_id": "transport_estimate_run", "script": PINCELL, "keff_uncertainty_pcm": 20},
+        context, event_queue,
+    )
+
+    assert result["status"] == "success", result
+    assert "1,000,000 particle histories): about 27 s on 4 threads" in result["message"]
+    assert "the best within them is about ±26 pcm" in result["message"]
+    assert agent.uploads == []
 
 
 def test_report_values_read_naturally():

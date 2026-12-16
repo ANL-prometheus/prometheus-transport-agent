@@ -1,6 +1,6 @@
 {
   "name": "Prometheus Transport Agent",
-  "description": "Builds OpenMC Monte Carlo models from a design description (listing every assumption), checks models for errors (overlaps, lost particles, nuclear data, model vs specification) and repairs them, runs them (optionally until k-eff or the tallies reach a target uncertainty), and returns k-eff with its statistical uncertainty, tallies and plots.",
+  "description": "Builds OpenMC Monte Carlo models from a design description (listing every assumption), checks models for errors (overlaps, lost particles, nuclear data, model vs specification) and repairs them, estimates a run's time and cost, runs them (optionally until k-eff or the tallies reach a target uncertainty), and returns k-eff with its statistical uncertainty, tallies and plots.",
   "version": "0.1.0",
   "capabilities": {
     "streaming": true,
@@ -101,10 +101,10 @@
       "id": "transport_run_openmc",
       "name": "Run OpenMC Model",
       "description": "Run an OpenMC model given as a complete Python script, and return k-eff with its uncertainty plus the statepoint file. Can run until k-eff or the tallies reach a target statistical uncertainty.",
-      "usage_notes": "Don't call this right after transport_build_model in the same turn unless the user's message explicitly asked to run (e.g. 'build and run…'). To run a model built by transport_build_model (or rerun an earlier run's model), pass its script_artifact_id (and no script). To change the number of particles, batches or inactive batches, pass particles/batches/inactive with the script_artifact_id: never rebuild a model or rewrite its script just to change those. For a requested precision (e.g. 'k-eff to ±10 pcm', 'tallies to 5%'), pass keff_uncertainty_pcm or tally_relative_error (with max_batches only if the user gives a limit): OpenMC then runs batches until the target is met or max_batches is reached; don't rewrite the script for this, and never loosen a target the user set. A tight target can need more time than the agent's run limit, which stops the run: then suggest a looser target (more particles per batch doesn't help, since the target needs about the same number of particle histories either way). Always say whether each target was met (the result's targets). Pass seed only when the user asks for one. Settings from the request don't change the script: the result's inputs_artifact_ids hold the exact OpenMC input that ran. Use for any OpenMC / Monte Carlo neutronics calculation, e.g. k-eff of a pincell or assembly. Write a complete, self-contained Python script using the openmc API (OpenMC 0.16): build openmc.Materials, openmc.Geometry and openmc.Settings (run_mode 'eigenvalue', with batches, inactive and particles set on model.settings), then end with model.export_to_model_xml(). The agent runs OpenMC itself: a model.run() call is treated as export-and-stop, so code after it does not run and arguments passed to it are ignored. openmc.examples (e.g. openmc.examples.pwr_pin_cell()) is available. Nuclear data is already configured: do not set cross_sections paths. Use temperatures the library has (e.g. 293.6, 600, 900 K). Keep runs modest (about 100 batches of 10,000 particles or fewer) unless the user asks for more precision; runs above the agent's limit on particles x batches are refused with an error saying the limit. Runs take turns: a run may wait in a queue and the result can arrive later. If the result is an error, read the error and output tails, fix the script, and call again; if the error says the queue is full or the user has too many runs, tell the user instead of retrying at once. For fluxes or reaction rates, add openmc.Tally objects to model.tallies: tallies of up to 50 rows come back with their values (mean and std. dev.); larger ones (e.g. mesh tallies) are summarized by size and kept in the statepoint, for transport_plot_results to plot. The result also has the three k-eff estimators and the leakage fraction. It has no geometry plot: use transport_plot_geometry when the user wants to see the model. Fixed-source runs work too (settings.run_mode = 'fixed source' with a source and tallies; set settings.photon_transport = True for photons, whose data is in the library): their results are the tallies. For a flux map, add a flux tally with a MeshFilter on an openmc.RegularMesh covering the fuel (about one mesh cell per pin or finer; a few hundred cells per side for a smooth picture, with more particles); for a thermal flux map also add a one-bin EnergyFilter([0.0, 0.625]). Report k-eff with its ± uncertainty and the nuclear data library.",
+      "usage_notes": "Don't call this right after transport_build_model in the same turn unless the user's message explicitly asked to run (e.g. 'build and run…'). To run a model built by transport_build_model (or rerun an earlier run's model), pass its script_artifact_id (and no script). To change the number of particles, batches or inactive batches, pass particles/batches/inactive with the script_artifact_id: never rebuild a model or rewrite its script just to change those. For a requested precision (e.g. 'k-eff to ±10 pcm', 'tallies to 5%'), pass keff_uncertainty_pcm or tally_relative_error (with max_batches only if the user gives a limit): OpenMC then runs batches until the target is met or max_batches is reached; don't rewrite the script for this, and never loosen a target the user set. A tight target can need more time than the agent's run limit, which stops the run: then suggest a looser target (more particles per batch doesn't help, since the target needs about the same number of particle histories either way). Always say whether each target was met (the result's targets). For a tight target or a large run, transport_estimate_run first says how long it would take and whether it fits the limits. Pass seed only when the user asks for one. Settings from the request don't change the script: the result's inputs_artifact_ids hold the exact OpenMC input that ran. Use for any OpenMC / Monte Carlo neutronics calculation, e.g. k-eff of a pincell or assembly. Write a complete, self-contained Python script using the openmc API (OpenMC 0.16): build openmc.Materials, openmc.Geometry and openmc.Settings (run_mode 'eigenvalue', with batches, inactive and particles set on model.settings), then end with model.export_to_model_xml(). The agent runs OpenMC itself: a model.run() call is treated as export-and-stop, so code after it does not run and arguments passed to it are ignored. openmc.examples (e.g. openmc.examples.pwr_pin_cell()) is available. Nuclear data is already configured: do not set cross_sections paths. Use temperatures the library has (e.g. 293.6, 600, 900 K). Keep runs modest (about 100 batches of 10,000 particles or fewer) unless the user asks for more precision; runs above the agent's limit on particles x batches are refused with an error saying the limit. Runs take turns: a run may wait in a queue and the result can arrive later. If the result is an error, read the error and output tails, fix the script, and call again; if the error says the queue is full or the user has too many runs, tell the user instead of retrying at once. For fluxes or reaction rates, add openmc.Tally objects to model.tallies: tallies of up to 50 rows come back with their values (mean and std. dev.); larger ones (e.g. mesh tallies) are summarized by size and kept in the statepoint, for transport_plot_results to plot. The result also has the three k-eff estimators and the leakage fraction. It has no geometry plot: use transport_plot_geometry when the user wants to see the model. Fixed-source runs work too (settings.run_mode = 'fixed source' with a source and tallies; set settings.photon_transport = True for photons, whose data is in the library): their results are the tallies. For a flux map, add a flux tally with a MeshFilter on an openmc.RegularMesh covering the fuel (about one mesh cell per pin or finer; a few hundred cells per side for a smooth picture, with more particles); for a thermal flux map also add a one-bin EnergyFilter([0.0, 0.625]). Report k-eff with its ± uncertainty and the nuclear data library.",
       "requires_approval": false,
       "expected_duration_seconds": 60,
-      "output_format": "JSON with keys: status, message, keff, keff_std, keff_estimators, leakage_fraction, tallies, batches, inactive, particles, seed, targets (for each target asked for: target, reached, met; plus batches_run and max_batches), openmc_version, nuclear_data_library, statepoint_artifact_id, script_artifact_id, report_artifact_id, inputs_artifact_ids (only when the request changed the script's settings)",
+      "output_format": "JSON with keys: status, message, keff, keff_std, keff_estimators, leakage_fraction, tallies, batches, inactive, particles, cost (wall_time_s, threads, core_hours, initialization_s, inactive_rate and active_rate in particles/s), seed, targets (for each target asked for: target, reached, met; plus batches_run and max_batches), openmc_version, nuclear_data_library, statepoint_artifact_id, script_artifact_id, report_artifact_id, inputs_artifact_ids (only when the request changed the script's settings)",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -152,6 +152,55 @@
             "type": "integer",
             "minimum": 1,
             "description": "Random number seed, for a reproducible or an independent run. Overrides the script's."
+          }
+        }
+      }
+    },
+    {
+      "id": "transport_estimate_run",
+      "name": "Estimate OpenMC Run",
+      "description": "Estimate how long an OpenMC run would take and what it would cost (CPU core-hours), and how many batches a target uncertainty for k-eff or the tallies needs, from a short pilot run of the model. Says whether the run fits the agent's run limits.",
+      "usage_notes": "Use when the user asks how long or how costly a run would be, or how many particles or batches a precision needs (e.g. 'how long would 1 million particles x 200 batches take?', 'what would it take to get k-eff to ±10 pcm?'), and before a run the user wants large or very precise. Ordinary runs don't need an estimate: run them. Pass the model's script_artifact_id (or a script) and the run settings to estimate (particles, batches, inactive; omitted ones are the script's), plus keff_uncertainty_pcm or tally_relative_error for a target. It runs a pilot of 42 batches of up to 1,000 particles (seconds to a minute) and uses no LLM. Report the time, the core-hours and whether it fits the limits; for a target that doesn't fit, report the best uncertainty within the limits the result gives (best_within_limits) and let the user choose. Say it is a rough estimate: the batches a target needs can be off by about ±50%. Then run only if the user asks, with transport_run_openmc and the same settings.",
+      "requires_approval": false,
+      "expected_duration_seconds": 30,
+      "output_format": "JSON with keys: status, message, estimate (run: batches, histories, wall_time_s, core_hours, over_limits; targets: the same for each target asked for, plus target and best_within_limits; threads), requested (run_mode, particles, batches, inactive), pilot (the measured rates and uncertainties), limits (run_time_s, particle_histories)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "script_artifact_id": {
+            "type": "string",
+            "x_artifact_ref": "single",
+            "description": "The script artifact (model.py) of a model built or run earlier, to estimate a run of it."
+          },
+          "script": {
+            "type": "string",
+            "description": "A complete OpenMC Python script that builds the model and ends with model.export_to_model_xml(), if there is no script artifact."
+          },
+          "particles": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Particles per batch of the run to estimate. Default: the script's."
+          },
+          "batches": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Batches of the run to estimate. Default: the script's."
+          },
+          "inactive": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Inactive batches of the run to estimate (eigenvalue runs). Default: the script's."
+          },
+          "keff_uncertainty_pcm": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "A k-eff target uncertainty in pcm: estimate the batches and time it needs."
+          },
+          "tally_relative_error": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 1,
+            "description": "A target largest relative error for every tally, e.g. 0.05: estimate the batches and time it needs."
           }
         }
       }

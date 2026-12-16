@@ -20,7 +20,8 @@ artifacts. It can also build a model from a design intent
 every assumption, writes the script from it, and the runner validates the model
 (overlaps, lost particles, nuclear data, spec vs model), repairing it until the
 checks pass or the attempts run out. transport_validate_model runs the same checks
-on any script, without an LLM.
+on any script, without an LLM, and transport_repair_model fixes a script that fails
+them. transport_estimate_run estimates a run's time and cost from a short pilot.
 
 The script runs in a separate process (runner.py, in the OpenMC conda env) as an
 unprivileged user, with an environment that holds no platform secrets, in a
@@ -36,6 +37,7 @@ import asyncio
 import difflib
 import json
 import logging
+import math
 import os
 import pwd
 import re
@@ -71,6 +73,7 @@ RESULTS_SKILL = "transport_plot_results"
 BUILD_SKILL = "transport_build_model"
 VALIDATE_SKILL = "transport_validate_model"
 REPAIR_SKILL = "transport_repair_model"
+ESTIMATE_SKILL = "transport_estimate_run"
 PLOT_TIMEOUT_S = 60.0
 PROGRESS_INTERVAL_S = 5.0
 QUEUE_POLL_S = 1.0
@@ -83,6 +86,7 @@ MAX_INTENT_CHARS = 20_000
 MAX_BUILD_ATTEMPTS = 3  # scripts written per build: the first plus repairs
 MAX_REPAIR_ATTEMPTS = 3  # repaired scripts written per transport_repair_model call
 VALIDATE_TIMEOUT_S = 180.0
+ESTIMATE_TIMEOUT_S = 180.0  # the pilot run of transport_estimate_run
 SPEC_FLAVOR = "medium"  # LLM flavors, mapped to models by LLM_CONFIG_PROFILE
 SCRIPT_FLAVOR = "large"
 DENSITY_TOLERANCE = 0.01  # relative; spec vs model
@@ -317,6 +321,7 @@ def make_workdir(
 RUN_INTEGERS = {"particles": 1, "batches": 1, "inactive": 0, "keff_uncertainty_pcm": 1,
                 "max_batches": 1, "seed": 1}
 TARGETS = {"keff_uncertainty_pcm", "tally_relative_error"}
+PCM = 1e-5  # k-eff targets are given in pcm
 
 
 def run_options(params: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
@@ -858,6 +863,133 @@ def _overrides(summary: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def _core_hours(hours: float) -> str:
+    return f"{hours:,.0f}" if hours >= 10 else f"{hours:.2g}"
+
+
+def _duration(seconds: float) -> str:
+    """e.g. '45 s', '3.5 min', '2.1 h'."""
+    if seconds < 100:
+        return f"{seconds:.0f} s"
+    if seconds < 6000:
+        return f"{seconds / 60:.1f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def cost_text(cost: dict[str, Any]) -> str:
+    """e.g. 'Run time 82 s on 4 threads (0.091 CPU core-hours).'"""
+    return (f"Run time {_duration(cost['wall_time_s'])} on {cost['threads']} threads "
+            f"({_core_hours(cost['core_hours'])} CPU core-hours).")
+
+
+def _compute_table(cost: dict[str, Any]) -> list[str]:
+    rows = [
+        ("Wall time", f"{_duration(cost['wall_time_s'])} (building the model and running OpenMC)"),
+        ("Threads", cost.get("threads")),
+        ("CPU core-hours", _core_hours(cost["core_hours"])),
+        ("OpenMC initialization", f"{cost['initialization_s']:.1f} s (mostly reading nuclear data)"
+         if cost.get("initialization_s") is not None else None),
+        ("Rate, inactive batches", f"{cost['inactive_rate']:,.0f} particles/s" if cost.get("inactive_rate") else None),
+        ("Rate, active batches", f"{cost['active_rate']:,.0f} particles/s" if cost.get("active_rate") else None),
+    ]
+    return ["", "## Compute", "", "| | |", "|---|---|",
+            *[f"| {name} | {_cell(value)} |" for name, value in rows if value is not None]]
+
+
+RUN_SIZE = ("particles", "batches", "inactive")
+
+
+def run_estimate(measured: dict[str, Any], options: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+    """Scale a pilot run (runner.py --estimate) to the run asked for: its wall time and
+    CPU cost and, for each target, the batches it needs, each checked against the
+    run limits. Times scale with the particle histories at the pilot's rates; an
+    uncertainty falls as 1/sqrt(active histories). Raises ValueError for a target
+    the model can't have."""
+    req, pilot = measured["requested"], measured["pilot"]
+    particles, batches, inactive = req["particles"], req["batches"], req["inactive"]
+    active_rate = pilot["active_rate"]
+    if not active_rate:
+        raise ValueError("The pilot run measured no transport rate.")
+    inactive_rate = pilot.get("inactive_rate") or active_rate
+    fixed_s = (measured.get("script_s") or 0) + (pilot.get("initialization_s") or 0)
+    inactive_s = inactive * particles / inactive_rate
+    threads, history_limit = measured["threads"], measured.get("history_limit") or 0
+
+    def run_of(n_batches: int) -> dict[str, Any]:
+        wall = fixed_s + inactive_s + (n_batches - inactive) * particles / active_rate
+        over = []
+        if wall > timeout_s:
+            over.append(f"the run time limit ({_duration(timeout_s)})")
+        if history_limit and n_batches * particles > history_limit:
+            over.append(f"the limit of {history_limit:,} particle histories")
+        return {"batches": n_batches, "histories": n_batches * particles, "wall_time_s": round(wall, 1),
+                "core_hours": round(wall * threads / 3600, 4), "over_limits": over}
+
+    # The most active histories the limits leave room for: the best reachable precision.
+    room = [(timeout_s - fixed_s - inactive_s) * active_rate]
+    if history_limit:
+        room.append(history_limit - inactive * particles)
+    best_active = max(min(room), 0)
+    pilot_histories = pilot["active"] * pilot["particles"]
+
+    def for_target(target: float, pilot_value: float) -> dict[str, Any]:
+        per_history = pilot_value * math.sqrt(pilot_histories)  # constant: value x sqrt(N)
+        needed = math.ceil((per_history / target) ** 2 / particles)
+        reached = per_history / math.sqrt(best_active) if best_active else None
+        return {"target": target, **run_of(max(batches, inactive + needed)), "best_within_limits": reached}
+
+    targets = {}
+    if "keff_uncertainty_pcm" in options:
+        if req["run_mode"] != "eigenvalue":
+            raise ValueError("A k-eff target applies to eigenvalue runs only; use tally_relative_error "
+                             "for a fixed-source run.")
+        if not pilot.get("keff_std"):
+            raise ValueError("The pilot run gave no k-eff uncertainty to scale.")
+        targets["keff_uncertainty_pcm"] = for_target(options["keff_uncertainty_pcm"], pilot["keff_std"] / PCM)
+    if "tally_relative_error" in options:
+        if pilot.get("max_relative_error") is None:
+            raise ValueError("tally_relative_error needs tallies that score, and "
+                             + ("none scored in the pilot run." if pilot.get("n_tallies") else "the model has none."))
+        targets["tally_relative_error"] = {
+            **for_target(options["tally_relative_error"], pilot["max_relative_error"]), "tally": pilot["tally"]}
+    return {"run": run_of(batches), "targets": targets, "threads": threads}
+
+
+def estimate_text(estimate: dict[str, Any], measured: dict[str, Any]) -> str:
+    """The estimate in words, for the reply."""
+    req, pilot, run = measured["requested"], measured["pilot"], estimate["run"]
+
+    def cost(r: dict[str, Any]) -> str:
+        return (f"{r['batches']:,} batches ({r['histories']:,} particle histories): about "
+                f"{_duration(r['wall_time_s'])} on {estimate['threads']} threads "
+                f"({_core_hours(r['core_hours'])} CPU core-hours)")
+
+    def fits(r: dict[str, Any]) -> str:
+        return "within the run limits" if not r["over_limits"] else "more than " + " and ".join(r["over_limits"])
+
+    inactive = f", {req['inactive']} inactive," if req["inactive"] else ""
+    parts = [f"Estimated run of {req['particles']:,} particles per batch{inactive} for "
+             f"{cost(run)}; {fits(run)}."]
+    keff = estimate["targets"].get("keff_uncertainty_pcm")
+    if keff:
+        text = f"For k-eff ±{keff['target']} pcm: {cost(keff)}; {fits(keff)}"
+        if keff["over_limits"] and keff["best_within_limits"]:
+            text += f"; the best within them is about ±{keff['best_within_limits']:.0f} pcm"
+        parts.append(text + ".")
+    tally = estimate["targets"].get("tally_relative_error")
+    if tally:
+        text = (f"For every tally to {_percent(tally['target'])} (the slowest is {tally['tally']}): "
+                f"{cost(tally)}; {fits(tally)}")
+        if tally["over_limits"] and tally["best_within_limits"]:
+            text += f"; the best within them is about {_percent(tally['best_within_limits'])}"
+        parts.append(text + ".")
+    pilot_batches = pilot["inactive"] + pilot["active"]
+    parts.append(f"Rough: scaled from a pilot of {pilot_batches} batches x {pilot['particles']:,} particles"
+                 + ("; the batches a target needs can be off by about ±50%" if estimate["targets"] else "")
+                 + ". Nothing was run at full size.")
+    return " ".join(parts)
+
+
 def target_text(targets: dict[str, Any]) -> str:
     """Whether each target was met, for the reply: '' if there were none."""
     if not targets:
@@ -946,8 +1078,9 @@ def run_report(summary: dict[str, Any]) -> str:
         ("Nuclear data", summary.get("nuclear_data_library")),
         ("OpenMC", summary.get("openmc_version")),
         ("Seed", summary.get("seed")),
-        ("Run time", f"{summary['runtime_s']:.0f} s" if summary.get("runtime_s") else None),
     ]
+    if not summary.get("cost"):  # the Compute section has it
+        rows.append(("Run time", f"{summary['runtime_s']:.0f} s" if summary.get("runtime_s") else None))
     leakage = summary.get("leakage_fraction") or {}
     if leakage.get("mean"):
         std = leakage.get("std_dev")
@@ -966,6 +1099,8 @@ def run_report(summary: dict[str, Any]) -> str:
     lines += [f"| {name} | {_cell(value)} |" for name, value in rows if value is not None]
     if summary.get("targets"):
         lines += _targets_table(summary["targets"])
+    if summary.get("cost"):
+        lines += _compute_table(summary["cost"])
     tallies = summary.get("tallies") or []
     if tallies:
         lines += ["", "## Tallies", "", "| Tally | Scores | Filters | Statistical uncertainty |",
@@ -1060,6 +1195,8 @@ class PrometheusTransportAgent(PrometheusAgent):
             return await self._validate(params, context, event_queue)
         if skill == REPAIR_SKILL:
             return await self._repair(params, context, event_queue)
+        if skill == ESTIMATE_SKILL:
+            return await self._estimate(params, context, event_queue)
         if skill != RUN_SKILL:
             return {"status": "error", "error": f"Unknown skill: {skill}"}
 
@@ -1325,6 +1462,7 @@ class PrometheusTransportAgent(PrometheusAgent):
             advice = ("It stopped before reaching its target: use a looser target or a smaller "
                       "max_batches." if TARGETS & (options or {}).keys()
                       else "Use fewer particles or batches.")
+            advice += " transport_estimate_run says what fits."
             return {
                 "status": "error",
                 "error": f"The OpenMC run exceeded {run_timeout_s():.0f} s and was stopped. {advice}",
@@ -1382,6 +1520,7 @@ class PrometheusTransportAgent(PrometheusAgent):
                 "particles",
                 "openmc_version",
                 "runtime_s",
+                "cost",
                 "keff_estimators",
                 "leakage_fraction",
                 "tallies",
@@ -1433,6 +1572,8 @@ class PrometheusTransportAgent(PrometheusAgent):
             message += f" Leakage fraction {leakage['mean']:.5f} ± {_fmt(leakage.get('std_dev'))}."
         if result.get("tallies"):
             message += f" {len(result['tallies'])} tally result(s) included."
+        if summary.get("cost"):
+            message += " " + cost_text(summary["cost"])
         reply = {
             "status": "success",
             "message": message,
@@ -1444,6 +1585,72 @@ class PrometheusTransportAgent(PrometheusAgent):
         if inputs_refs:
             reply["inputs_artifact_ids"] = [ref.artifact_id for ref in inputs_refs]
         return reply
+
+    # --- transport_estimate_run -----------------------------------------------------
+
+    async def _estimate(
+        self, params: dict[str, Any], context: RequestContext, event_queue: EventQueue
+    ) -> dict[str, Any]:
+        """transport_estimate_run: a short pilot run of the model, scaled to the run
+        asked for: its time and CPU cost and, for a target, the batches it needs,
+        against the run limits. No LLM, no artifacts."""
+        script, problem = await self._script_from(params, context)
+        if problem:
+            return {"status": "error", "error": problem}
+        options, problem = run_options(params)
+        if problem:
+            return {"status": "error", "error": problem}
+        size = {key: options[key] for key in RUN_SIZE if key in options}
+        go_background = self._backgrounder(context, event_queue)
+
+        async def on_wait(ahead: int) -> None:
+            await go_background(f"Waiting for a free OpenMC slot for the pilot run: {ahead} run(s) ahead.")
+
+        async def estimate() -> dict[str, Any]:
+            files = {"model.py": script}
+            if size:
+                files["run_options.json"] = json.dumps(size)
+            root, workdir = make_workdir(files)
+            try:
+                async with self.run_queue.slot(self._user(), on_wait):
+                    await self.send_status_update(
+                        context=context, event_queue=event_queue,
+                        message="Estimating the run: a short pilot run of the model…",
+                    )
+                    worker = OpenMCRunWorker(workdir, root, ESTIMATE_TIMEOUT_S, args=("--estimate",))
+                    run = await self.run_worker(worker, context, event_queue)
+            finally:
+                shutil.rmtree(root, ignore_errors=True)
+            return self._report_estimate(run, options)
+
+        return await self._hand_off(estimate(), go_background, "Estimating the run; the result will follow.")
+
+    def _report_estimate(self, run: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+        output = {"stdout_tail": run["stdout_tail"], "stderr_tail": run["stderr_tail"]}
+        if run["outcome"] != "finished":
+            return {"status": "error", "error": f"The pilot run {run['outcome'].replace('_', ' ')} "
+                    f"after {run['elapsed_s']} s.", **output}
+        measured = run["result"]
+        if not measured:
+            return {"status": "error",
+                    "error": f"The estimator exited with status {run['returncode']} and no result.", **output}
+        if measured.get("status") != "success":
+            stage = measured.get("stage", "estimate")
+            what = {"script": "The script failed", "settings": "Invalid run settings"}.get(
+                stage, f"The estimate failed ({stage})")
+            return {"status": "error", "error": f"{what}: {measured.get('error')}", **output}
+        try:
+            estimate = run_estimate(measured, options, run_timeout_s())
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
+        return {
+            "status": "success",
+            "message": estimate_text(estimate, measured),
+            "estimate": estimate,
+            "requested": measured["requested"],
+            "pilot": measured["pilot"],
+            "limits": {"run_time_s": run_timeout_s(), "particle_histories": measured.get("history_limit") or None},
+        }
 
     # --- transport_build_model ------------------------------------------------------
 
