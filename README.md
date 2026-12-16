@@ -29,8 +29,11 @@ the statepoint (download), the script that ran, and a run report (Markdown)
 - **`transport_run_openmc`** runs a `script` (or a `script_artifact_id`): a
   complete OpenMC Python script that builds the model and ends with
   `model.export_to_model_xml()`. Optional `particles`, `batches` and `inactive`
-  override the script's settings. The card's `usage_notes` tell the orchestrator how
-  to write it.
+  override the script's settings; `keff_uncertainty_pcm` or `tally_relative_error`
+  (with an optional `max_batches`) run until a target uncertainty is met (OpenMC
+  triggers), and `seed` sets the seed. These edit the exported XML, never the script;
+  the run then also returns that `model.xml`, to reproduce it. The card's
+  `usage_notes` tell the orchestrator how to write it.
 - **`transport_build_model`** turns a description of the design into a checked
   model (see "Building models" below). The orchestrator then runs it with
   `transport_run_openmc` and the model's `script_artifact_id`.

@@ -313,14 +313,19 @@ def make_workdir(
     return root, workdir
 
 
-RUN_SETTINGS = ("particles", "batches", "inactive")
+# Whole-number run inputs and their smallest values.
+RUN_INTEGERS = {"particles": 1, "batches": 1, "inactive": 0, "keff_uncertainty_pcm": 1,
+                "max_batches": 1, "seed": 1}
+TARGETS = {"keff_uncertainty_pcm", "tally_relative_error"}
 
 
-def run_options(params: dict[str, Any]) -> tuple[dict[str, int], str | None]:
-    """particles / batches / inactive overrides from the skill parameters, or an error
-    message. They let a model be rerun at another size without changing its script."""
-    options: dict[str, int] = {}
-    for key in RUN_SETTINGS:
+def run_options(params: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Run settings from the skill parameters, or an error message: the run size
+    (particles, batches, inactive), precision targets with max_batches, and the
+    seed. They change a run's precision and cost, never its answer, and apply
+    without changing the script."""
+    options: dict[str, Any] = {}
+    for key, least in RUN_INTEGERS.items():
         value = params.get(key)
         if value in (None, ""):
             continue
@@ -328,11 +333,25 @@ def run_options(params: dict[str, Any]) -> tuple[dict[str, int], str | None]:
             number = int(value)
         except (TypeError, ValueError):
             return {}, f"{key} must be a whole number"
-        if number != float(value) or number < (0 if key == "inactive" else 1):
-            return {}, f"{key} must be a whole number of at least {0 if key == 'inactive' else 1}"
+        if number != float(value) or number < least:
+            return {}, f"{key} must be a whole number of at least {least}"
         options[key] = number
+    value = params.get("tally_relative_error")
+    if value not in (None, ""):
+        try:
+            fraction = float(value)
+        except (TypeError, ValueError):
+            return {}, "tally_relative_error must be a number"
+        if not 0 < fraction < 1:
+            return {}, "tally_relative_error must be between 0 and 1, e.g. 0.05 for 5%"
+        options["tally_relative_error"] = fraction
     if "batches" in options and options.get("inactive", 0) >= options["batches"]:
         return {}, "batches must be larger than inactive"
+    if "max_batches" in options:
+        if not TARGETS & options.keys():
+            return {}, "max_batches applies only with a target (keff_uncertainty_pcm or tally_relative_error)"
+        if options["max_batches"] <= options.get("batches", 0):
+            return {}, "max_batches must be larger than batches"
     return options, None
 
 
@@ -811,21 +830,94 @@ def model_report(
 
 
 
+def _percent(fraction: float) -> str:
+    return f"{100 * fraction:.3g}%"
+
+
 def _overrides(summary: dict[str, Any]) -> str:
-    """e.g. '50,000 particles/batch (the script sets 10,000)'; '' if none."""
+    """The run settings that came from the request, not the script, e.g.
+    '50,000 particles/batch (the script sets 10,000), a k-eff target of ±10 pcm';
+    '' if none."""
     names = {"particles": "particles/batch", "batches": "batches", "inactive": "inactive batches"}
     parts = []
+    options = summary.get("run_options") or {}
     for key, original in (summary.get("script_settings") or {}).items():
-        if summary.get(key) is not None and summary[key] != original:
-            parts.append(f"{summary[key]:,} {names[key]} (the script sets {original:,})")
+        # Batches run differ from the batches set when a target extended the run.
+        value = options.get(key, summary.get(key))
+        if value is not None and value != original:
+            parts.append(f"{value:,} {names[key]} (the script sets {original:,})")
+    if "keff_uncertainty_pcm" in options:
+        parts.append(f"a k-eff target of ±{options['keff_uncertainty_pcm']} pcm")
+    if "tally_relative_error" in options:
+        parts.append(f"a tally target of {_percent(options['tally_relative_error'])} relative error")
+    max_batches = (summary.get("targets") or {}).get("max_batches")
+    if max_batches:
+        parts.append(f"at most {max_batches:,} batches")
+    if "seed" in options:
+        parts.append(f"seed {options['seed']}")
     return ", ".join(parts)
 
 
+def target_text(targets: dict[str, Any]) -> str:
+    """Whether each target was met, for the reply: '' if there were none."""
+    if not targets:
+        return ""
+    run = f"after {targets['batches_run']:,} batches"
+    if targets.get("max_batches") and targets["batches_run"] >= targets["max_batches"]:
+        run += " (max_batches)"
+    parts = []
+    keff = targets.get("keff_uncertainty_pcm")
+    if keff and keff["met"]:
+        parts.append(f"Target ±{keff['target']} pcm met {run}.")
+    elif keff:
+        reached = "no uncertainty" if keff["reached"] is None else f"±{keff['reached']:g} pcm"
+        parts.append(f"Target ±{keff['target']} pcm NOT met: {reached} {run}.")
+    tally = targets.get("tally_relative_error")
+    if tally and tally["met"]:
+        parts.append(f"Tally target {_percent(tally['target'])} met: largest relative error "
+                     f"{_percent(tally['reached'])} ({tally['tally']}) {run}.")
+    elif tally:
+        reached = ("no tally scored" if tally["reached"] is None
+                   else f"largest relative error {_percent(tally['reached'])} in {tally['tally']}")
+        parts.append(f"Tally target {_percent(tally['target'])} NOT met: {reached} {run}.")
+    return " ".join(parts)
+
+
+def _targets_table(targets: dict[str, Any]) -> list[str]:
+    rows = []
+    keff = targets.get("keff_uncertainty_pcm")
+    if keff:
+        rows.append((f"k-eff uncertainty ±{keff['target']} pcm",
+                     "none" if keff["reached"] is None else f"±{keff['reached']:g} pcm",
+                     "yes" if keff["met"] else "**no**"))
+    tally = targets.get("tally_relative_error")
+    if tally:
+        rows.append((f"Tally relative error {_percent(tally['target'])}",
+                     "no scores" if tally["reached"] is None
+                     else f"{_percent(tally['reached'])} (largest, {tally['tally']})",
+                     "yes" if tally["met"] else "**no**"))
+    lines = ["", "## Targets", "", *_table(("Target", "Reached", "Met"), rows), ""]
+    limit = f" (at most {targets['max_batches']:,})" if targets.get("max_batches") else ""
+    return lines + [f"Batches run: {targets['batches_run']:,}{limit}."]
+
+
+def _inputs_note(names: list[str]) -> str:
+    if names == ["model.xml"]:
+        return ("The OpenMC input this run used is attached as model.xml: running `openmc` "
+                "in a folder with it reproduces this run.")
+    return (f"The OpenMC inputs this run changed are attached ({', '.join(names)}): use them "
+            "in place of the files model.py writes to reproduce this run.")
+
+
 def _uncertainty(tally: dict[str, Any]) -> str:
-    """A mesh tally's relative uncertainty in words; '' for other tallies."""
+    """A tally's relative uncertainty in words: the spread over a mesh tally's
+    bins, the largest for other tallies."""
     u = tally.get("uncertainty") or {}
+    if not u:
+        largest = tally.get("max_relative_error")
+        return "" if largest is None else f"largest {100 * largest:.2g}%"
     if u.get("median_relative") is None:
-        return "no scores" if u else ""
+        return "no scores"
     text = f"median {100 * u['median_relative']:.1f}%, 95th percentile {100 * u['p95_relative']:.1f}%"
     if u.get("unscored_fraction"):
         text += f"; {100 * u['unscored_fraction']:.1f}% of bins unscored"
@@ -848,11 +940,12 @@ def run_report(summary: dict[str, Any]) -> str:
             histories += f" ({particles * (batches - summary['inactive']):,} active)"
     rows = [
         ("Particles per batch", f"{particles:,}" if particles else None),
-        ("Batches", batches),
+        ("Batches", f"{batches:,}" if batches else None),
         ("Inactive batches", summary.get("inactive")),
         ("Particle histories", histories),
         ("Nuclear data", summary.get("nuclear_data_library")),
         ("OpenMC", summary.get("openmc_version")),
+        ("Seed", summary.get("seed")),
         ("Run time", f"{summary['runtime_s']:.0f} s" if summary.get("runtime_s") else None),
     ]
     leakage = summary.get("leakage_fraction") or {}
@@ -865,10 +958,14 @@ def run_report(summary: dict[str, Any]) -> str:
             rows.append((name, f"{est['mean']:.5f} ± {_fmt(est.get('std_dev'))}"))
     overridden = _overrides(summary)
     if overridden:
-        lines += ["", f"Run size set by this request, not the script: {overridden}. Running "
+        lines += ["", f"Run settings set by this request, not the script: {overridden}. Running "
                   "`model.py` alone uses the script's own settings."]
+        if summary.get("run_inputs"):
+            lines[-1] += " " + _inputs_note(summary["run_inputs"])
     lines += ["", "| | |", "|---|---|"]
     lines += [f"| {name} | {_cell(value)} |" for name, value in rows if value is not None]
+    if summary.get("targets"):
+        lines += _targets_table(summary["targets"])
     tallies = summary.get("tallies") or []
     if tallies:
         lines += ["", "## Tallies", "", "| Tally | Scores | Filters | Statistical uncertainty |",
@@ -1083,7 +1180,7 @@ class PrometheusTransportAgent(PrometheusAgent):
                     await task
                 raise
             return await self._report(
-                run, workdir, script, context, event_queue, script_artifact_id
+                run, workdir, script, context, event_queue, script_artifact_id, options
             )
         finally:
             shutil.rmtree(root, ignore_errors=True)
@@ -1218,15 +1315,19 @@ class PrometheusTransportAgent(PrometheusAgent):
         context: RequestContext,
         event_queue: EventQueue,
         script_artifact_id: str | None = None,
+        options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Turn the runner's outcome into the skill result, uploading artifacts on success.
         A script that came from an artifact isn't uploaded again."""
         output = {"stdout_tail": run["stdout_tail"], "stderr_tail": run["stderr_tail"]}
         if run["outcome"] == "timed_out":
+            # A target needs about the same number of histories however they are batched.
+            advice = ("It stopped before reaching its target: use a looser target or a smaller "
+                      "max_batches." if TARGETS & (options or {}).keys()
+                      else "Use fewer particles or batches.")
             return {
                 "status": "error",
-                "error": f"The OpenMC run exceeded {run_timeout_s():.0f} s and was stopped. "
-                "Use fewer particles or batches.",
+                "error": f"The OpenMC run exceeded {run_timeout_s():.0f} s and was stopped. {advice}",
                 **output,
             }
         if run["outcome"] == "cancelled":
@@ -1285,10 +1386,23 @@ class PrometheusTransportAgent(PrometheusAgent):
                 "leakage_fraction",
                 "tallies",
                 "tallies_omitted",
+                "seed",
+                "targets",
                 "script_settings",
+                "run_options",
+                "run_inputs",
             )
             if key in result
         }
+        # The exact inputs that ran, when the request changed the script's settings.
+        inputs_refs = [
+            await self._upload(
+                context, event_queue, path=workdir / name, mime_type="application/xml",
+                description="OpenMC input as run, with the run settings from this request",
+            )
+            for name in summary.get("run_inputs") or []
+            if (workdir / name).is_file()
+        ]
         summary["nuclear_data_library"] = library
         report_path = workdir / "run_report.md"
         report_path.write_text(run_report(summary))
@@ -1309,9 +1423,11 @@ class PrometheusTransportAgent(PrometheusAgent):
             f" ({batches}, {result['particles']} particles/batch, "
             f"{library or 'default'} data)."
         )
+        if summary.get("targets"):
+            message += " " + target_text(summary["targets"])
         overridden = _overrides(summary)
         if overridden:
-            message += f" Run size set by this request: {overridden}."
+            message += f" Run settings set by this request: {overridden}."
         leakage = result.get("leakage_fraction")
         if leakage and (leakage.get("mean") or 0) > 0:
             message += f" Leakage fraction {leakage['mean']:.5f} ± {_fmt(leakage.get('std_dev'))}."
@@ -1325,6 +1441,8 @@ class PrometheusTransportAgent(PrometheusAgent):
             "script_artifact_id": script_artifact_id,
             "report_artifact_id": report_ref.artifact_id,
         }
+        if inputs_refs:
+            reply["inputs_artifact_ids"] = [ref.artifact_id for ref in inputs_refs]
         return reply
 
     # --- transport_build_model ------------------------------------------------------

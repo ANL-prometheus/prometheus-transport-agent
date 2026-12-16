@@ -18,6 +18,7 @@ deliberately lacks.
 import importlib.util
 import json
 import os
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -118,6 +119,59 @@ def test_runs_within_the_budget_pass(tmp_path, monkeypatch):
     (tmp_path / "settings.xml").write_text(SETTINGS_XML.format(particles=1000, batches=100))
 
     assert runner.check_budget(tmp_path) is None
+
+
+def model_xml(tmp_path: Path, run_mode: str = "eigenvalue", **options) -> Path:
+    """A model.xml like OpenMC exports (settings and one tally), with run options."""
+    (tmp_path / "model.xml").write_text(
+        f"<model><settings><run_mode>{run_mode}</run_mode><particles>1000</particles>"
+        "<batches>20</batches><inactive>5</inactive><keff_trigger><threshold>0.01</threshold>"
+        "<type>std_dev</type></keff_trigger></settings><tallies><tally id=\"1\" name=\"flux\">"
+        "<scores>flux</scores></tally></tallies></model>"
+    )
+    (tmp_path / "run_options.json").write_text(json.dumps(options))
+    return tmp_path / "model.xml"
+
+
+def test_targets_and_seed_become_openmc_triggers_in_the_exported_xml(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENMC_MAX_PARTICLE_HISTORIES", "1000000")
+    xml = model_xml(tmp_path, keff_uncertainty_pcm=10, tally_relative_error=0.05, seed=7)
+
+    problem, applied = runner.apply_run_options(tmp_path)
+
+    assert problem is None
+    settings = ET.parse(xml).getroot().find("settings")
+    # The script's own k-eff trigger is replaced, not doubled.
+    assert [(k.findtext("type"), k.findtext("threshold")) for k in settings.findall("keff_trigger")] == [
+        ("std_dev", "0.0001")]
+    assert settings.findtext("seed") == "7"
+    # max_batches defaults to what the history budget allows.
+    assert (settings.findtext("trigger/active"), settings.findtext("trigger/max_batches")) == ("true", "1000")
+    tally_trigger = ET.parse(xml).getroot().find("tallies/tally/trigger").attrib
+    assert tally_trigger == {"type": "rel_err", "threshold": "0.05", "ignore_zeros": "true"}
+    assert applied["max_batches"] == 1000 and applied["edited"] == ["model.xml"]
+    assert runner.check_budget(tmp_path) is None  # 1,000 x 1,000 fits the limit exactly
+
+
+@pytest.mark.parametrize("options, error", [
+    ({"keff_uncertainty_pcm": 10}, "eigenvalue runs only"),
+    ({"tally_relative_error": 0.05, "max_batches": 20}, "larger than the run's 20 batches"),
+])
+def test_targets_that_cannot_apply_are_refused(tmp_path, options, error):
+    model_xml(tmp_path, run_mode="fixed source" if "keff_uncertainty_pcm" in options else "eigenvalue",
+              **options)
+
+    problem, _ = runner.apply_run_options(tmp_path)
+
+    assert error in problem
+
+
+def test_a_target_run_is_budgeted_to_its_max_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENMC_MAX_PARTICLE_HISTORIES", "100000")
+    model_xml(tmp_path, keff_uncertainty_pcm=10, max_batches=500)
+    runner.apply_run_options(tmp_path)
+
+    assert "up to 500,000 particle histories (500 batches" in runner.check_budget(tmp_path)
 
 
 def test_zero_budget_means_no_limit(tmp_path, monkeypatch):
@@ -337,6 +391,27 @@ def test_inactive_batches_must_be_fewer_than_batches(tmp_path):
     result = run(tmp_path, script)
 
     assert result["stage"] == "settings" and "more batches" in result["error"]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(importlib.util.find_spec("openmc") is None, reason="needs OpenMC")
+def test_a_run_continues_until_its_k_eff_target_is_met(tmp_path):
+    (tmp_path / "run_options.json").write_text(
+        json.dumps({"keff_uncertainty_pcm": 300, "max_batches": 1000, "seed": 3}))
+    script = (
+        "import openmc.examples\n"
+        "model = openmc.examples.pwr_pin_cell()\n"
+        "model.settings.particles, model.settings.batches, model.settings.inactive = 500, 10, 3\n"
+        "model.export_to_model_xml()\n"
+    )
+
+    result = run(tmp_path, script)
+
+    assert result["status"] == "success", result
+    target = result["targets"]["keff_uncertainty_pcm"]
+    assert target["met"] and target["reached"] <= 300
+    assert 10 < result["batches"] == result["targets"]["batches_run"] < 1000  # past the script's 10
+    assert result["seed"] == 3 and result["run_inputs"] == ["model.xml"]
 
 
 # --- --validate --------------------------------------------------------------------

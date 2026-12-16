@@ -44,7 +44,7 @@ SCRIPT = "model.py"
 RESULT = "result.json"
 INPUT_FILES = ("model.xml", "settings.xml")
 PLOT_OPTIONS = "plot_options.json"  # plot modes: the options for the plot
-RUN_OPTIONS = "run_options.json"  # run mode: particles/batches/inactive to override
+RUN_OPTIONS = "run_options.json"  # run mode: run size, targets and seed from the request
 STATEPOINT = "statepoint.h5"  # results-plot mode: the statepoint to plot from
 PLOT_PIXELS = (1200, 1200)
 DPI = 200
@@ -104,18 +104,42 @@ def _settings(workdir: Path) -> ET.Element | None:
 
 
 RUN_SETTINGS = ("particles", "batches", "inactive")
+PCM = 1e-5  # k-eff targets are given in pcm
+
+
+def _history_limit() -> int:
+    """OPENMC_MAX_PARTICLE_HISTORIES; 0 means no limit."""
+    return int(float(os.getenv("OPENMC_MAX_PARTICLE_HISTORIES") or 0))
+
+
+def _set(parent: ET.Element, tag: str, value) -> None:
+    element = parent.find(tag)
+    if element is None:
+        element = ET.SubElement(parent, tag)
+    element.text = str(value)
+
+
+def _fresh(parent: ET.Element, tag: str) -> ET.Element:
+    """An empty child element in place of any the script wrote."""
+    for old in parent.findall(tag):
+        parent.remove(old)
+    return ET.SubElement(parent, tag)
 
 
 def apply_run_options(workdir: Path) -> tuple[str | None, dict]:
-    """Set the particles, batches and inactive batches from run_options.json on the
-    exported settings, so a model can be rerun at another size without changing its
-    script. Returns (why the options can't be applied, or None; the script's own
-    values of the settings that were overridden)."""
+    """Apply run_options.json to the exported XML: the run size (particles, batches,
+    inactive), precision targets (OpenMC's triggers) and the seed. Only those
+    elements change, so the model itself can't, and the script is never touched.
+
+    Returns (why the options can't be applied, or None; what was applied:
+    options, the script's own values of the overridden size settings,
+    max_batches for a target, and the input files that changed)."""
     path = workdir / RUN_OPTIONS
     if not path.is_file():
         return None, {}
     options = json.loads(path.read_text())
-    xml = workdir / ("model.xml" if (workdir / "model.xml").is_file() else "settings.xml")
+    combined = (workdir / "model.xml").is_file()
+    xml = workdir / ("model.xml" if combined else "settings.xml")
     if not xml.is_file():
         return "The script exported no settings to change.", {}
     tree = ET.parse(xml)
@@ -123,31 +147,77 @@ def apply_run_options(workdir: Path) -> tuple[str | None, dict]:
     settings = root if root.tag == "settings" else root.find("settings")
     if settings is None:
         return "The exported model has no settings to change.", {}
-    if "inactive" in options and (settings.findtext("run_mode") or "").strip() == "fixed source":
+    fixed_source = (settings.findtext("run_mode") or "").strip() == "fixed source"
+    if "inactive" in options and fixed_source:
         return "Inactive batches apply to eigenvalue runs only; leave inactive out.", {}
-    script_settings = {}
+    if "keff_uncertainty_pcm" in options and fixed_source:
+        return ("A k-eff target applies to eigenvalue runs only; use tally_relative_error "
+                "for a fixed-source run."), {}
+    applied = {"options": options, "script_settings": {}, "edited": [xml.name]}
     for key in RUN_SETTINGS:
         if key in options:
             element = settings.find(key)
             if element is not None and (element.text or "").strip():
-                script_settings[key] = int(float(element.text))
-            if element is None:
-                element = ET.SubElement(settings, key)
-            element.text = str(int(options[key]))
+                applied["script_settings"][key] = int(float(element.text))
+            _set(settings, key, int(options[key]))
+    if "seed" in options:
+        _set(settings, "seed", int(options["seed"]))
     try:
+        particles = int(float(settings.findtext("particles")))
         batches = int(settings.findtext("batches"))
         inactive = int(settings.findtext("inactive") or 0)
     except (TypeError, ValueError):
-        return None, script_settings  # OpenMC reports missing settings itself
+        return "The run settings need particles and batches; set them in the script or the request.", {}
     if inactive >= batches:
         return f"There must be more batches ({batches}) than inactive batches ({inactive}).", {}
+
+    tally_tree = None
+    keff_target, tally_target = options.get("keff_uncertainty_pcm"), options.get("tally_relative_error")
+    if keff_target or tally_target:
+        limit = _history_limit()
+        max_batches = int(options.get("max_batches") or (limit // particles if limit > 0 else 10 * batches))
+        if max_batches <= batches:
+            if "max_batches" in options:
+                return f"max_batches ({max_batches}) must be larger than the run's {batches} batches.", {}
+            return (f"A target needs room for more than the run's {batches} batches, but the limit of "
+                    f"{limit:,} particle histories allows at most {max_batches} batches of "
+                    f"{particles:,} particles. Use fewer particles per batch."), {}
+        trigger = _fresh(settings, "trigger")
+        _set(trigger, "active", "true")
+        _set(trigger, "max_batches", max_batches)
+        applied["max_batches"] = max_batches
+        if keff_target:
+            keff = _fresh(settings, "keff_trigger")
+            _set(keff, "type", "std_dev")
+            _set(keff, "threshold", f"{keff_target * PCM:.6g}")
+        if tally_target:
+            if combined:
+                tallies = root.find("tallies")
+            elif (workdir / "tallies.xml").is_file():
+                tally_tree = ET.parse(workdir / "tallies.xml")
+                tallies = tally_tree.getroot()
+            else:
+                tallies = None
+            tally_elements = tallies.findall("tally") if tallies is not None else []
+            if not tally_elements:
+                return "tally_relative_error needs tallies, and the model has none.", {}
+            for tally in tally_elements:
+                for old in tally.findall("trigger"):
+                    tally.remove(old)
+                # Bins that score nothing (e.g. mesh cells outside the fuel) can't meet it.
+                ET.SubElement(tally, "trigger", {
+                    "type": "rel_err", "threshold": f"{tally_target:.6g}", "ignore_zeros": "true"})
     tree.write(xml)
-    return None, script_settings
+    if tally_tree is not None:
+        tally_tree.write(workdir / "tallies.xml")
+        applied["edited"].append("tallies.xml")
+    return None, applied
 
 
 def check_budget(workdir: Path) -> str | None:
-    """Why the run is too large to start, or None if it is within the limit."""
-    limit = int(float(os.getenv("OPENMC_MAX_PARTICLE_HISTORIES") or 0))
+    """Why the run is too large to start, or None if it is within the limit. A run
+    with a target (active triggers) may run up to its max_batches."""
+    limit = _history_limit()
     settings = _settings(workdir)
     if limit <= 0 or settings is None:
         return None
@@ -156,6 +226,20 @@ def check_budget(workdir: Path) -> str | None:
         batches = int(float(settings.findtext("batches")))
     except (TypeError, ValueError):
         return None  # missing or odd settings: OpenMC reports those itself
+    trigger = settings.find("trigger")
+    if trigger is not None and (trigger.findtext("active") or "").strip().lower() == "true":
+        try:
+            max_batches = int(float(trigger.findtext("max_batches")))
+        except (TypeError, ValueError):
+            max_batches = batches
+        if max_batches > batches:
+            if particles * max_batches <= limit:
+                return None
+            return (
+                f"To reach its target the run may take up to {particles * max_batches:,} particle "
+                f"histories ({max_batches} batches x {particles:,} particles); the limit is "
+                f"{limit:,}. Use a smaller max_batches or fewer particles per batch."
+            )
     if particles * batches <= limit:
         return None
     return (
@@ -201,6 +285,19 @@ def mesh_uncertainty(tally) -> dict:
     }
 
 
+def max_relative_error(tally) -> float | None:
+    """The largest relative error over the bins that scored, as OpenMC's rel_err
+    trigger with ignore_zeros measures it; None if nothing scored."""
+    import numpy as np
+
+    mean = np.abs(np.asarray(tally.mean, float)).ravel()
+    std = np.asarray(tally.std_dev, float).ravel()
+    scored = mean > 0
+    if not scored.any():
+        return None
+    return _finite(np.nanmax(std[scored] / mean[scored]))
+
+
 def summarize_tally(tally) -> dict:
     """One tally's description, plus its values when it is small."""
     summary = {
@@ -209,6 +306,7 @@ def summarize_tally(tally) -> dict:
         "scores": [str(s) for s in tally.scores],
         "nuclides": [str(n) for n in tally.nuclides],
         "filters": [_filter_label(f) for f in tally.filters],
+        "max_relative_error": max_relative_error(tally),
     }
     if any(type(f).__name__ == "MeshFilter" for f in tally.filters):
         summary["uncertainty"] = mesh_uncertainty(tally)
@@ -252,10 +350,12 @@ def summarize(statepoint: Path, workdir: Path, runtime_s: float) -> dict:
             "status": "success",
             # Statepoint values are NumPy scalars; JSON needs plain Python types.
             "run_mode": str(sp.run_mode),
-            "batches": int(sp.n_batches),
+            # Batches run: a run with a target (triggers) goes past n_batches.
+            "batches": int(sp.current_batch),
             # Fixed-source runs have no inactive batches (OpenMC gives None).
             "inactive": int(sp.n_inactive) if sp.n_inactive is not None else None,
             "particles": int(sp.n_particles),
+            "seed": int(sp.seed),
             "openmc_version": ".".join(str(int(v)) for v in sp.version),
             "statepoint": str(statepoint.relative_to(workdir)),
             "runtime_s": round(runtime_s, 2),
@@ -275,6 +375,29 @@ def summarize(statepoint: Path, workdir: Path, runtime_s: float) -> dict:
     return result
 
 
+def targets_reached(result: dict, applied: dict) -> dict:
+    """For each precision target asked for: the target, the value reached, and
+    whether it was met; with the batches run and the most allowed."""
+    options, targets = applied.get("options") or {}, {}
+    if "keff_uncertainty_pcm" in options:
+        std = result.get("keff_std")
+        reached = None if std is None else round(std / PCM, 1)
+        targets["keff_uncertainty_pcm"] = {
+            "target": options["keff_uncertainty_pcm"], "reached": reached,
+            "met": reached is not None and reached <= options["keff_uncertainty_pcm"]}
+    if "tally_relative_error" in options:
+        worst = max(((t["max_relative_error"], t.get("name") or f"tally {t['id']}")
+                     for t in result.get("tallies") or [] if t.get("max_relative_error") is not None),
+                    default=(None, None))
+        targets["tally_relative_error"] = {
+            "target": options["tally_relative_error"], "reached": worst[0], "tally": worst[1],
+            "met": worst[0] is not None and worst[0] <= options["tally_relative_error"]}
+    if targets:
+        targets["batches_run"] = result.get("batches")
+        targets["max_batches"] = applied.get("max_batches")
+    return targets
+
+
 def _load_model(workdir: Path):
     import openmc
 
@@ -284,6 +407,8 @@ def _load_model(workdir: Path):
         geometry=workdir / "geometry.xml",
         materials=workdir / "materials.xml",
         settings=workdir / "settings.xml",
+        tallies=workdir / "tallies.xml",  # optional: skipped if absent
+        plots=workdir / "plots.xml",
     )
 
 
@@ -1248,9 +1373,18 @@ def main(
         except Exception:
             return _error(workdir, "plot", traceback.format_exc(limit=4))
 
-    problem, script_settings = apply_run_options(workdir)
+    problem, applied = apply_run_options(workdir)
     if problem:
         return _error(workdir, "settings", problem)
+    if applied:
+        # A malformed edit should fail here, clearly, not deep inside OpenMC.
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                _load_model(workdir)
+        except Exception as exc:
+            return _error(workdir, "settings",
+                          f"The run settings could not be applied: {type(exc).__name__}: {exc}")
     too_large = check_budget(workdir)
     if too_large:
         return _error(workdir, "budget", too_large)
@@ -1269,8 +1403,14 @@ def main(
         result = summarize(statepoint, workdir, time.monotonic() - start)
     except Exception:
         return _error(workdir, "statepoint", traceback.format_exc(limit=4))
-    if script_settings:  # the run size came from the request, not the script
-        result["script_settings"] = script_settings
+    if applied:  # settings from the request, not the script
+        result["run_options"] = applied["options"]
+        result["run_inputs"] = applied["edited"]  # the exact inputs, to reproduce the run
+        if applied["script_settings"]:
+            result["script_settings"] = applied["script_settings"]
+        targets = targets_reached(result, applied)
+        if targets:
+            result["targets"] = targets
     return _write(workdir, result)
 
 

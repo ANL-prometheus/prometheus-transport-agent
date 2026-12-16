@@ -735,11 +735,50 @@ async def test_run_overrides_particles_and_batches_without_changing_the_script(
     assert seen["model.py"] == PINCELL
 
 
-@pytest.mark.parametrize("params", [{"particles": 0}, {"batches": 1.5}, {"batches": 10, "inactive": 10}])
+@pytest.mark.parametrize("params", [
+    {"particles": 0}, {"batches": 1.5}, {"batches": 10, "inactive": 10},
+    {"keff_uncertainty_pcm": 0}, {"tally_relative_error": 5},  # 5 means 500%: not a fraction
+    {"max_batches": 500},  # only with a target
+    {"keff_uncertainty_pcm": 10, "batches": 100, "max_batches": 100},
+])
 async def test_bad_run_overrides_are_refused(agent, params, context, event_queue):
     result = await agent._execute({"script": PINCELL, **params}, context, event_queue)
 
     assert result["status"] == "error"
+
+
+TARGET_MISSED = """
+(work / "statepoint.300.h5").write_bytes(b"HDF")
+(work / "model.xml").write_text("<model/>")
+(work / "result.json").write_text(json.dumps({
+    "status": "success", "run_mode": "eigenvalue", "keff": 1.16, "keff_std": 0.00017,
+    "batches": 300, "inactive": 5, "particles": 1000, "openmc_version": "0.16.0",
+    "statepoint": "statepoint.300.h5", "runtime_s": 3.0, "seed": 1,
+    "run_options": {"keff_uncertainty_pcm": 10, "max_batches": 300},
+    "run_inputs": ["model.xml"],
+    "targets": {"keff_uncertainty_pcm": {"target": 10, "reached": 17.0, "met": False},
+                "batches_run": 300, "max_batches": 300}}))
+"""
+
+
+async def test_a_missed_target_is_reported_and_the_exact_input_kept(
+    agent, monkeypatch, tmp_path, context, event_queue
+):
+    monkeypatch.setattr(agent_module, "RUNNER", fake_runner(tmp_path, TARGET_MISSED))
+
+    result = await agent._execute(
+        {"script": PINCELL, "keff_uncertainty_pcm": 10, "max_batches": 300}, context, event_queue
+    )
+
+    assert result["status"] == "success", result
+    assert "Target ±10 pcm NOT met: ±17 pcm after 300 batches (max_batches)." in result["message"]
+    # model.py alone wouldn't reproduce this run: the input that ran is kept.
+    names = [Path(u["file_path"]).name for u in agent.uploads]
+    assert names == ["statepoint.300.h5", "model.py", "model.xml", "run_report.md"]
+    assert result["inputs_artifact_ids"] == ["art-3"]
+    report = agent.uploads[-1]["data"].decode()
+    assert "| k-eff uncertainty ±10 pcm | ±17 pcm | **no** |" in report
+    assert "running `openmc` in a folder with it reproduces this run" in report
 
 
 def test_run_report_notes_overrides_and_shows_leakage_in_percent():
